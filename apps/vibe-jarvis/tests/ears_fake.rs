@@ -189,21 +189,258 @@ async fn a_mumble_gets_say_again_and_the_answer_is_heard_without_the_wake_word()
     e.will_hear("A jarvis sc obbora revolting", 0.3);
     r.mic.play(&wake(USER_HZ));
     r.wait_said(Who::Jarvis, "Say again?").await;
-    r.wait_log("follow-up: listening 8 s").await;
+    // He was called: a conversation, listening on.
+    r.wait_log("conversation opened").await;
+    r.wait_log("conversation: listening (closes after 20 s")
+        .await;
     r.wait_idle().await;
     e.will_hear("Yeah do that", 0.8);
     r.mic.play(&talk(USER_HZ));
     r.wait_said(Who::Jarvis, "You asked: Yeah do that").await;
-    // Someone else answering in the window: dropped.
-    r.wait_idle().await;
-    e.will_hear("A jarvis I don't know", 0.3);
-    r.mic.play(&wake(USER_HZ));
-    r.wait_log("follow-up: listening").await;
+    // Someone else answering: dropped, the conversation goes on.
     r.wait_idle().await;
     e.will_hear("Sure", 0.8);
     r.mic.play(&talk(OTHER_HZ));
-    r.wait_log("in the follow-up window").await;
+    r.wait_log("in the conversation").await;
     r.wait_log("ignored: another voice").await;
+    assert!(r.jarvis.hub.status().ears.conversation);
+}
+
+/// Set how long a conversation lasts without a word (ring time: the
+/// scripted microphone plays four times real time).
+fn set_idle(r: &Rig, secs: u32) {
+    let mut settings = r.jarvis.hub.status().ears.settings;
+    settings.conversation_idle_secs = secs;
+    r.jarvis
+        .ears_request(vibe_client::jarvis::Request::SetEars { settings });
+}
+
+fn in_conv(r: &Rig) -> bool {
+    r.jarvis.hub.status().ears.conversation
+}
+
+/// The user says `text` without the wake word (and it's heard).
+async fn say(r: &Rig, e: &FakeEngines, text: &str) {
+    r.wait_idle().await;
+    e.will_hear(text, 0.8);
+    r.mic.play(&talk(USER_HZ));
+    r.wait_idle().await;
+}
+
+#[tokio::test]
+async fn a_wake_opens_a_conversation_and_the_next_lines_need_no_wake_word() {
+    let (r, e) = fake_rig(false).await;
+    e.will_hear("A jarvis what's running", 0.8);
+    r.mic.play(&wake(USER_HZ));
+    r.wait_said(Who::Jarvis, "You asked: What's running").await;
+    r.wait_log("conversation opened").await;
+    assert!(in_conv(&r));
+    assert!(
+        vibe_jarvis::hub::tip_of(&r.jarvis.hub.status()).contains("in a conversation")
+            || r.jarvis.hub.status().brain.state == vibe_client::jarvis::BrainState::Thinking
+    );
+    for line in ["And the server", "What about the tests", "Merge it"] {
+        say(&r, &e, line).await;
+        r.wait_said(Who::Jarvis, &format!("You asked: {line}"))
+            .await;
+    }
+    assert_eq!(answers(&r), 4, "{:#?}", r.conv());
+    let heard_in_conv = r
+        .ears_log()
+        .iter()
+        .filter(|l| l.starts_with("heard:") && l.contains("in the conversation"))
+        .count();
+    assert_eq!(heard_in_conv, 3, "{:#?}", r.ears_log());
+    assert!(in_conv(&r));
+    // Nobody asked the model: in a conversation the rules say "to me".
+    assert!(
+        !r._tmp.path().join("fake-state/ears-checks").exists(),
+        "{:#?}",
+        r.ears_log()
+    );
+}
+
+#[tokio::test]
+async fn other_voices_and_lines_for_someone_else_are_ignored_and_it_stays_open() {
+    let (r, e) = fake_rig(false).await;
+    e.will_hear("A jarvis what's running", 0.8);
+    r.mic.play(&wake(USER_HZ));
+    r.wait_said(Who::Jarvis, "You asked: What's running").await;
+    // Another voice (the TV, someone in the room).
+    r.wait_idle().await;
+    e.will_hear("Sure go for it", 0.8);
+    r.mic.play(&talk(OTHER_HZ));
+    r.wait_log("ignored: another voice").await;
+    // The user, to someone else.
+    say(&r, &e, "Hold on babe").await;
+    r.wait_log("ignored: talking to someone else | Hold on babe")
+        .await;
+    say(&r, &e, "Nah I was talking to Dale").await;
+    r.wait_log("ignored: talking to someone else | Nah I was talking to Dale")
+        .await;
+    // About him, to someone else.
+    say(&r, &e, "Jarvis is this AI thing I built").await;
+    r.wait_log("ignored: talking about me").await;
+    assert!(in_conv(&r));
+    assert_eq!(answers(&r), 1, "{:#?}", r.conv());
+    // Still open: the next line for him is answered.
+    say(&r, &e, "What's next").await;
+    r.wait_said(Who::Jarvis, "You asked: What's next").await;
+    assert!(in_conv(&r));
+}
+
+#[tokio::test]
+async fn dismissed_the_conversation_closes() {
+    let (r, e) = fake_rig(false).await;
+    for bye in ["Fuck off", "That's all", "Later jarvis"] {
+        e.will_hear("A jarvis what's running", 0.8);
+        r.mic.play(&wake(USER_HZ));
+        r.wait("a conversation", || in_conv(&r)).await;
+        let log = r.ears_log().len();
+        say(&r, &e, bye).await;
+        r.wait(&format!("\"{bye}\" to close it"), || {
+            r.ears_log()[log..]
+                .iter()
+                .any(|l| l.contains("conversation closed: dismissed"))
+        })
+        .await;
+        assert!(!in_conv(&r), "{bye}");
+    }
+    // Closed: talk without the wake word isn't heard.
+    let before = answers(&r);
+    say(&r, &e, "What's running").await;
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    assert_eq!(answers(&r), before, "{:#?}", r.conv());
+}
+
+#[tokio::test]
+async fn the_brain_ends_it_unless_a_question_is_pending() {
+    let (r, e) = fake_rig(false).await;
+    // A question back: his end is overruled, the conversation goes on.
+    e.will_hear(
+        "A jarvis end Which one boss the parser or the sprites?",
+        0.8,
+    );
+    r.mic.play(&wake(USER_HZ));
+    r.wait_said(Who::Jarvis, "Which one boss").await;
+    r.wait_log("the brain would end the conversation, but he asked a question")
+        .await;
+    assert!(in_conv(&r));
+    // The answer: handled, nothing pending: he ends it.
+    say(&r, &e, "End The parser one is done boss.").await;
+    r.wait_said(Who::Jarvis, "The parser one is done boss.")
+        .await;
+    r.wait_log("conversation closed: the brain ended it").await;
+    assert!(!in_conv(&r));
+    // The marker never shows.
+    assert!(
+        !r.conv().iter().any(|(_, t)| t.contains("<end/>")),
+        "{:#?}",
+        r.conv()
+    );
+}
+
+#[tokio::test]
+async fn a_quiet_spell_closes_it() {
+    let (r, e) = fake_rig(false).await;
+    set_idle(&r, 4);
+    e.will_hear("A jarvis what's running", 0.8);
+    r.mic.play(&wake(USER_HZ));
+    r.wait_said(Who::Jarvis, "You asked: What's running").await;
+    r.wait_log("conversation: listening (closes after 4 s")
+        .await;
+    r.wait_log("conversation closed: idle").await;
+    assert!(!in_conv(&r));
+    let before = answers(&r);
+    say(&r, &e, "Anything else").await;
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    assert_eq!(answers(&r), before, "{:#?}", r.conv());
+}
+
+#[tokio::test]
+async fn muting_closes_it() {
+    let (r, e) = fake_rig(false).await;
+    e.will_hear("A jarvis what's running", 0.8);
+    r.mic.play(&wake(USER_HZ));
+    r.wait("a conversation", || in_conv(&r)).await;
+    say(&r, &e, "Go quiet for twenty minutes").await;
+    r.wait_log("conversation closed: muted").await;
+    assert!(!in_conv(&r));
+    r.jarvis.mute(0);
+    // The panel's mute too.
+    e.will_hear("A jarvis what's running", 0.8);
+    r.mic.play(&wake(USER_HZ));
+    r.wait("a conversation", || in_conv(&r)).await;
+    r.jarvis
+        .ears_request(vibe_client::jarvis::Request::Mute { minutes: 30 });
+    assert!(!in_conv(&r));
+}
+
+#[tokio::test]
+async fn barge_in_keeps_the_conversation_and_he_never_hears_himself() {
+    let (r, e) = fake_rig(true).await;
+    e.will_hear("A jarvis what's running", 0.8);
+    r.mic.play(&wake(USER_HZ));
+    r.wait_said(Who::Jarvis, "You asked: What's running").await;
+    r.wait("him talking", || r.jarvis.hub.is_speaking()).await;
+    assert!(in_conv(&r));
+    // Talk while he speaks (no barge-in phrase): not captured.
+    let log = r.ears_log().len();
+    r.mic.play(&talk(USER_HZ));
+    r.wait_idle().await;
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert!(
+        !r.ears_log()[log..].iter().any(|l| l.starts_with("heard:")),
+        "{:#?}",
+        r.ears_log()
+    );
+    assert!(r.jarvis.hub.is_speaking());
+    // "Hey Jarvis, hold up": he stops, the conversation stays open.
+    e.will_hear("A jarvis hold up", 0.8);
+    r.mic.play(&wake(USER_HZ));
+    r.wait_log("barge-in: \"hey Jarvis\"").await;
+    r.wait_log("command: Stop").await;
+    assert!(!r.jarvis.hub.is_speaking());
+    assert!(in_conv(&r));
+    // And the next line needs no wake word.
+    say(&r, &e, "What's next").await;
+    r.wait_said(Who::Jarvis, "You asked: What's next").await;
+}
+
+#[tokio::test]
+async fn the_announcer_waits_while_a_conversation_is_open() {
+    let (r, e) = fake_rig(false).await;
+    e.will_hear("A jarvis what's running", 0.8);
+    r.mic.play(&wake(USER_HZ));
+    r.wait_said(Who::Jarvis, "You asked: What's running").await;
+    assert!(in_conv(&r));
+    r.wait_idle().await;
+    r.jarvis.on_host_event("box", &done("s1", "Fix the parser"));
+    tokio::time::sleep(Duration::from_millis(1500)).await;
+    assert!(notices(&r).is_empty(), "{:#?}", r.conv());
+    assert!(
+        r.jarvis.hub.status().hold.quiet.contains("we're talking"),
+        "{:?}",
+        r.jarvis.hub.status().hold
+    );
+    // Over: out it comes.
+    say(&r, &e, "We're good").await;
+    r.wait_log("conversation closed: dismissed").await;
+    r.wait("the announcement", || !notices(&r).is_empty()).await;
+    assert_eq!(notices(&r), ["Fix the parser is done, boss."]);
+    // A reply after it opens a conversation (no wake word).
+    r.wait_log("follow-up: listening").await;
+    say(&r, &e, "Nice what else is going on").await;
+    r.wait_said(Who::Jarvis, "You asked: Nice what else is going on")
+        .await;
+    r.wait_log("conversation opened").await;
+    assert!(in_conv(&r));
+    // The model check got the last exchange.
+    let checks =
+        std::fs::read_to_string(r._tmp.path().join("fake-state").join("ears-checks")).unwrap();
+    assert!(checks.contains("Fix the parser is done"), "{checks}");
+    say(&r, &e, "And the sprites").await;
+    r.wait_said(Who::Jarvis, "You asked: And the sprites").await;
 }
 
 #[tokio::test]

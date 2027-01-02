@@ -452,32 +452,44 @@ impl Jarvis {
 
     /// A spoken question (the ears heard it): like [`ask`](Self::ask).
     pub async fn ask_heard(&self, text: &str) -> (String, bool) {
+        let t = self.converse(text).await;
+        (t.text, t.is_error)
+    }
+
+    /// A spoken question in a conversation: the answer, and whether the
+    /// brain said the conversation is done ([`crate::ears::conversation::END`]).
+    pub async fn converse(&self, text: &str) -> Turn {
         self.hub.user_spoke(text);
-        self.answer(text).await
+        self.answer_turn(text).await
     }
 
     /// The user's `text` (already in the conversation): the answer.
     async fn answer(&self, text: &str) -> (String, bool) {
+        let t = self.answer_turn(text).await;
+        (t.text, t.is_error)
+    }
+
+    async fn answer_turn(&self, text: &str) -> Turn {
         // "Not right now" / "what you got?" about what he brought up.
         if let Some(reply) = self.on_hold_phrase(text) {
             if reply.is_empty() {
-                return ("Here's what I held, boss.".into(), false);
+                return Turn::said("Here's what I held, boss.");
             }
             self.hub.jarvis_said(&reply);
-            return (reply, false);
+            return Turn::said(&reply);
         }
         // The answer to "want it?" (a Fable offer, a retry): the app's
         // own gate, the brain isn't asked.
         if let Some(reply) = self.jobs.answer(text) {
             self.hub.jarvis_said(&reply);
-            return (reply, false);
+            return Turn::said(&reply);
         }
         // "Think hard on this" / "bring out Fable": the user picked the
         // tier; the brain isn't asked (Fable is still only offered).
         if let Some(o) = crate::escalate::override_of(text) {
             let reply = self.escalate_override(o);
             self.hub.jarvis_said(&reply);
-            return (reply, false);
+            return Turn::said(&reply);
         }
         self.jobs.take_turn_lines();
         let style = crate::style::Style::detect(text);
@@ -508,17 +520,25 @@ impl Jarvis {
                 if reply.text.is_empty() && lines.is_empty() {
                     let text = "I came up blank on that one, boss.".to_string();
                     self.hub.jarvis_said(&text);
-                    return (text, false);
+                    return Turn::said(&text);
                 }
                 let full = crate::jobs::with_lines(&reply.text, &lines);
                 let spoken = crate::jobs::with_lines(&reply.spoken, &lines);
                 self.hub.jarvis_answered(&full, &spoken);
-                (full, false)
+                Turn {
+                    text: full,
+                    is_error: false,
+                    end: reply.end,
+                }
             }
             Err(msg) => {
                 let msg = crate::jobs::with_lines(&msg, &lines);
                 self.hub.jarvis_said(&msg);
-                (msg, true)
+                Turn {
+                    text: msg,
+                    is_error: true,
+                    end: false,
+                }
             }
         }
     }
@@ -739,5 +759,23 @@ pub fn first_run(exe: &std::path::Path) {
     s.autostart_set_up = true;
     if let Err(e) = s.save_to(&path) {
         log::warn!("saving {}: {e}", path.display());
+    }
+}
+
+/// A spoken question's answer ([`Jarvis::converse`]).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Turn {
+    pub text: String,
+    pub is_error: bool,
+    /// The brain said the conversation is done.
+    pub end: bool,
+}
+
+impl Turn {
+    fn said(text: &str) -> Self {
+        Self {
+            text: text.to_string(),
+            ..Self::default()
+        }
     }
 }

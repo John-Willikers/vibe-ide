@@ -158,6 +158,10 @@ pub fn ears_text(e: &EarsView, now_ms: u64) -> String {
         EarsState::Starting => "Ears: starting…".to_string(),
         EarsState::Downloading if detail.is_empty() => "Ears: downloading the models…".into(),
         EarsState::Downloading => format!("Ears: {detail}"),
+        EarsState::Listening if e.conversation => {
+            "Ears: listening (conversation: no wake word needed)".to_string()
+        }
+        EarsState::Hearing if e.conversation => "Ears: hearing you… (conversation)".to_string(),
         EarsState::Listening if e.follow_up => "Ears: listening for your answer".to_string(),
         EarsState::Listening => "Ears: listening for \"hey Jarvis\"".to_string(),
         EarsState::Hearing => "Ears: hearing you…".to_string(),
@@ -493,6 +497,11 @@ mod tests {
         assert_eq!(ears_text(&e, 0), "Ears: listening for \"hey Jarvis\"");
         e.follow_up = true;
         assert_eq!(ears_text(&e, 0), "Ears: listening for your answer");
+        e.conversation = true;
+        assert!(ears_text(&e, 0).starts_with("Ears: listening (conversation"));
+        e.state = EarsState::Hearing;
+        assert_eq!(ears_text(&e, 0), "Ears: hearing you… (conversation)");
+        e.conversation = false;
         e.state = EarsState::MicLost;
         e.detail = "the device was unplugged".into();
         assert_eq!(

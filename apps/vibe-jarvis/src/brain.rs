@@ -79,7 +79,17 @@ say \"That's a Fable-size job, boss. Want it?\" and let the user answer, never c
 again to push it through). When a <job-result> comes in, give the user its gist.
 
 ",
-    crate::escalate::rubric!()
+    crate::escalate::rubric!(),
+    "
+
+Conversations: the user mostly talks to you out loud. \"Hey Jarvis\" opens a conversation: after \
+it they keep talking without the wake word until it ends. End it yourself when it's done: when \
+the user's request is handled and nothing is pending, put <end/> at the very end of your reply, \
+and you stop listening until they call you again. Don't end it while you asked the user \
+something or wait for their answer (\"which one?\", a Fable \"Want it?\", a \"do it\" \
+confirmation), or while they're clearly still going. When unsure, don't end it: it closes by \
+itself after a quiet spell.
+"
 );
 
 /// How the brain's `claude` is started.
@@ -220,6 +230,8 @@ pub struct Reply {
     pub spoken: String,
     /// The tools it called: `(name, input JSON)`.
     pub tools: Vec<(String, String)>,
+    /// It ended the conversation ([`crate::ears::conversation::END`]).
+    pub end: bool,
 }
 
 /// The context snapshot put in front of each question.
@@ -695,11 +707,13 @@ impl Brain {
                 } else {
                     text
                 };
+                let (text, end) = crate::ears::conversation::take_end(&text);
                 let split = crate::style::split_reply(&text);
                 return Ok(Reply {
                     text: split.full,
                     spoken: split.spoken,
                     tools: turn.tools,
+                    end,
                 });
             }
         }

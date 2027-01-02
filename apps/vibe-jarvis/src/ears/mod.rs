@@ -9,8 +9,13 @@
 //! The thread only hears; this module decides what to do about it
 //! ([`crate::app::Jarvis::run_ears`]) and keeps the ears' part of the
 //! status ([`EarsView`]).
+//!
+//! The wake word (or the hotkey, or a reply after he spoke up) opens a
+//! conversation ([`conversation`]): the user talks without the wake word
+//! until they dismiss him, the brain says it's done, or it goes quiet.
 
 pub mod addressee;
+pub mod conversation;
 pub mod engines;
 pub mod enroll;
 pub mod hotkey;
@@ -27,6 +32,7 @@ use tokio::sync::mpsc::UnboundedReceiver;
 use vibe_client::jarvis::{DebugKind, EarsSettings, EarsState};
 
 use crate::app::Jarvis;
+use conversation::Close;
 use engines::{Engines, SherpaEngines};
 use listener::{
     Control, EarsEvent, Listener, ListenerConfig, MicFn, Trigger, Utterance, VoiceScore,
@@ -97,6 +103,7 @@ impl Ears {
         let control = Arc::new(Control::default());
         *control.device.lock().unwrap_or_else(|e| e.into_inner()) = settings.input_device.clone();
         control.set_voice_threshold(settings.voice_threshold);
+        control.set_conversation_idle(idle_of(&settings));
         let print = setup
             .voiceprint_path
             .as_deref()
@@ -162,18 +169,26 @@ pub fn hotkey_spec(settings: &EarsSettings) -> String {
     }
 }
 
+/// A conversation's quiet spell, from the settings.
+pub fn idle_of(settings: &EarsSettings) -> std::time::Duration {
+    std::time::Duration::from_secs(u64::from(settings.conversation_idle_secs.clamp(2, 600)))
+}
+
 /// What he says when he didn't get it.
 pub const SAY_AGAIN: &str = "Say again?";
 
 /// How an utterance was heard, for the model check.
-pub fn how_heard(u: &Utterance, last_question: &str) -> String {
+pub fn how_heard(u: &Utterance, last_said: &str) -> String {
     let mut how = match u.trigger {
         Trigger::Wake(p) => format!("right after the wake phrase \"{}\"", p.text()),
         Trigger::Hotkey => "the user pressed the push-to-talk key".to_string(),
         Trigger::FollowUp => format!(
-            "no wake phrase: in the seconds after Jarvis asked the user \"{}\"",
-            last_question.trim()
+            "no wake phrase: in the seconds after Jarvis told the user \"{}\"",
+            last_said.trim()
         ),
+        Trigger::Conversation => "no wake phrase needed: in a conversation with Jarvis (the \
+                                  user called him a moment ago and they are talking)"
+            .to_string(),
     };
     if u.speech_before {
         how.push_str("; someone was already talking just before the wake phrase");
@@ -187,6 +202,7 @@ pub fn describe(u: &Utterance) -> String {
         Trigger::Wake(p) => format!("after \"{}\"", p.text()),
         Trigger::Hotkey => "push-to-talk".to_string(),
         Trigger::FollowUp => "in the follow-up window".to_string(),
+        Trigger::Conversation => "in the conversation".to_string(),
     };
     let conf = u.confidence.map_or_else(
         || "confidence unknown".to_string(),
@@ -305,6 +321,7 @@ impl Jarvis {
                 }
                 EarsEvent::Enrolled(made) => self.enrolled(made),
                 EarsEvent::FollowUp(open) => self.hub.update_status(|s| s.ears.follow_up = open),
+                EarsEvent::ConversationClosed(why) => self.conversation_closed(why),
                 EarsEvent::Barge { phrase, .. } => {
                     // Cut him off at once; "hold up" / "Jarvis, stop" then
                     // listen for what the user wants (a wake phrase is
@@ -329,8 +346,20 @@ impl Jarvis {
         let Some(ears) = self.ears.clone() else {
             return;
         };
+        self.act(&ears, &u).await;
+        // In a conversation every turn ends listening on (the quiet spell
+        // counted once he's done talking), whatever came of the line.
+        if ears.control.in_conversation() {
+            self.follow_up();
+        }
+    }
+
+    async fn act(self: &Arc<Self>, ears: &Arc<Ears>, u: &Utterance) {
         let log = |text: &str, detail: &str| self.hub.debug(DebugKind::Ears, text, detail);
-        log(&format!("heard: \"{}\"", u.text), &describe(&u));
+        log(&format!("heard: \"{}\"", u.text), &describe(u));
+        let in_conv = u.trigger == Trigger::Conversation || ears.control.in_conversation();
+        // A call: the wake word or the hotkey (it opens a conversation).
+        let call = matches!(u.trigger, Trigger::Wake(_) | Trigger::Hotkey);
         // Only the user: other voices (someone in the room, the TV) are
         // dropped. The hotkey is the user's own hand: no check.
         let settings = ears.settings();
@@ -358,13 +387,27 @@ impl Jarvis {
                 "teach me the user's voice (the tray's \"Teach Jarvis my voice\")",
             ),
         }
-        let (text, vocative) = phrases::strip_wake(&u.text);
-        // About him ("I told Jarvis to go quiet"): never a command.
-        let rules = addressee::rules(&text, vocative, u.trigger, u.speech_before);
-        if rules == Some(addressee::Verdict::AboutMe) {
-            log("talking to me? about me, by the rules", "");
-            log("ignored: talking about me, not to me", &text);
+        // "Later Jarvis", "thanks Jarvis": the end of the conversation.
+        if in_conv && phrases::sign_off(&u.text) {
+            self.obey(phrases::Command::Dismiss, &u.text);
             return;
+        }
+        let (text, vocative) = phrases::strip_wake(&u.text);
+        // About him ("I told Jarvis to go quiet"), or to someone else
+        // ("hold on babe"): never a command, and a conversation stays open.
+        let rules = addressee::rules(&text, vocative, u.trigger, u.speech_before);
+        match rules {
+            Some(addressee::Verdict::AboutMe) => {
+                log("talking to me? about me, by the rules", "");
+                log("ignored: talking about me, not to me", &text);
+                return;
+            }
+            Some(addressee::Verdict::Others) => {
+                log("talking to me? to someone else, by the rules", "");
+                log("ignored: talking to someone else", &text);
+                return;
+            }
+            _ => {}
         }
         // Dismissed, muted, stopped: at once, no questions asked.
         if let Some(c) = phrases::command(&text) {
@@ -383,6 +426,7 @@ impl Jarvis {
         if text.is_empty() {
             if matches!(u.trigger, Trigger::Wake(_)) {
                 // Just the wake word: he's listening.
+                self.open_conversation(u);
                 self.hub.jarvis_said("Yes, boss?");
                 self.follow_up();
             }
@@ -399,6 +443,9 @@ impl Jarvis {
                 ),
                 &text,
             );
+            if call {
+                self.open_conversation(u);
+            }
             self.say_again();
             return;
         }
@@ -418,13 +465,22 @@ impl Jarvis {
                         &self.brain.claude(),
                         &dir,
                         &u.text,
-                        &how_heard(&u, &self.last_spoken()),
+                        &how_heard(u, &self.last_spoken()),
+                        &self.last_exchange(),
                     )
                     .await
                 {
                     Ok(v) => {
                         log(&format!("talking to me? {}, the model says", v.label()), "");
                         v
+                    }
+                    // In a conversation the default is "to me".
+                    Err(e) if in_conv => {
+                        log(
+                            "talking to me? couldn't check: to me (in a conversation)",
+                            &e,
+                        );
+                        addressee::Verdict::ToMe
                     }
                     Err(e) => {
                         log("talking to me? couldn't check: unclear", &e);
@@ -438,19 +494,131 @@ impl Jarvis {
                 log("ignored: talking about me, not to me", &text);
                 return;
             }
+            addressee::Verdict::Others => {
+                log("ignored: talking to someone else", &text);
+                return;
+            }
             addressee::Verdict::Unclear => {
                 log("unclear: asking again", &text);
+                if call {
+                    self.open_conversation(u);
+                }
                 self.say_again();
                 return;
             }
             addressee::Verdict::ToMe => {}
         }
         log("accepted", &text);
-        self.ask_heard(&text).await;
-        // He asked something back: listen for the answer.
-        if self.last_spoken().trim_end().ends_with('?') {
+        self.open_conversation(u);
+        let turn = self.converse(&text).await;
+        if turn.end {
+            match self.pending_question() {
+                Some(why) => log(
+                    &format!("the brain would end the conversation, but {why}: listening on"),
+                    "",
+                ),
+                None => {
+                    self.close_conversation(Close::BrainEnded);
+                }
+            }
+        } else if !ears.control.in_conversation() && self.last_spoken().trim_end().ends_with('?') {
+            // Closed meanwhile, and he asked something back: listen for
+            // the answer.
             self.follow_up();
         }
+    }
+
+    /// Something the user still has to answer: he asked a question, or a
+    /// yes is pending (a Fable offer, a retry). `None`: nothing.
+    fn pending_question(&self) -> Option<&'static str> {
+        if self.jobs.pending().is_some() {
+            return Some("a yes is pending");
+        }
+        if self.last_spoken().trim_end().ends_with('?') {
+            return Some("he asked a question");
+        }
+        None
+    }
+
+    /// The last exchange, for the "talking to me?" model check: the
+    /// user's last line and what he said back.
+    fn last_exchange(&self) -> String {
+        let panel = self.hub.panel();
+        let mut lines = Vec::new();
+        for c in panel.conversation.iter().rev() {
+            let text = if c.spoken.is_empty() {
+                crate::ui::lead(&c.text).to_string()
+            } else {
+                c.spoken.clone()
+            };
+            match c.who {
+                vibe_client::jarvis::Who::Jarvis | vibe_client::jarvis::Who::Notice
+                    if lines.is_empty() =>
+                {
+                    lines.push(format!("Jarvis: {}", crate::hub::clip(text.trim(), 400)));
+                }
+                vibe_client::jarvis::Who::User => {
+                    lines.push(format!("User: {}", crate::hub::clip(text.trim(), 400)));
+                    break;
+                }
+                _ => {}
+            }
+            if lines.len() == 2 {
+                break;
+            }
+        }
+        lines.reverse();
+        lines.join("\n")
+    }
+
+    /// Open a conversation (the user called him, or replied after he
+    /// spoke up): from now on he takes what they say without the wake
+    /// word.
+    fn open_conversation(&self, u: &Utterance) {
+        let Some(ears) = &self.ears else {
+            return;
+        };
+        if ears.control.open_conversation() {
+            ears.control.cancel_follow_up();
+            self.hub
+                .debug(DebugKind::Ears, "conversation opened", &describe(u));
+            self.hub.update_status(|s| {
+                s.ears.conversation = true;
+                s.ears.follow_up = false;
+            });
+        }
+    }
+
+    /// Close the conversation (dismissed, the brain is done, muted...):
+    /// true when one was open.
+    pub fn close_conversation(&self, why: Close) -> bool {
+        let Some(ears) = &self.ears else {
+            return false;
+        };
+        if !ears.control.close_conversation() {
+            return false;
+        }
+        self.conversation_closed(why);
+        true
+    }
+
+    /// The conversation is over: say so in the status and the log, and let
+    /// what waits to be said come.
+    fn conversation_closed(&self, why: Close) {
+        self.hub.debug(
+            DebugKind::Ears,
+            &format!("conversation closed: {}", why.label()),
+            "",
+        );
+        self.hub.update_status(|s| s.ears.conversation = false);
+        self.announcer.poke();
+    }
+
+    /// In a conversation with the user right now.
+    pub fn in_conversation(&self) -> bool {
+        self.ears
+            .as_ref()
+            .is_some_and(|e| e.control.in_conversation())
     }
 
     /// What he last said out loud (his newest answer's spoken part).
@@ -471,15 +639,20 @@ impl Jarvis {
             .unwrap_or_default()
     }
 
-    /// Listen for the user's answer, without the wake word, for the
-    /// follow-up window once he's done talking.
+    /// Once he's done talking, listen without the wake word: in a
+    /// conversation, until it goes quiet; else for the follow-up window (a
+    /// reply opens a conversation).
     pub fn follow_up(&self) {
         let Some(ears) = &self.ears else {
             return;
         };
-        let secs = ears.settings().follow_up_secs.clamp(1, 60);
-        ears.control
-            .request_follow_up(std::time::Duration::from_secs(u64::from(secs)));
+        let settings = ears.settings();
+        let open_for = if ears.control.in_conversation() {
+            idle_of(&settings)
+        } else {
+            std::time::Duration::from_secs(u64::from(settings.follow_up_secs.clamp(1, 60)))
+        };
+        ears.control.request_follow_up(open_for);
     }
 
     /// The microphone went (grey icon, a toast) or came back (a toast).
@@ -509,9 +682,13 @@ impl Jarvis {
             .debug(DebugKind::Ears, &format!("command: {c:?}"), text);
         match c {
             Command::Dismiss => {
-                // Stop at once, drop the question, say nothing.
+                // Stop at once, drop the question; a conversation ends
+                // with a soft chime, nothing said.
                 self.hub.stop_speaking();
                 ears.control.cancel_follow_up();
+                if self.close_conversation(Close::Dismissed) {
+                    self.hub.chime();
+                }
             }
             Command::Stop => {
                 self.hub.stop_speaking();
@@ -682,6 +859,7 @@ impl Jarvis {
             .lock()
             .unwrap_or_else(|e| e.into_inner()) = settings.input_device.clone();
         ears.control.set_voice_threshold(settings.voice_threshold);
+        ears.control.set_conversation_idle(idle_of(&settings));
         *ears.settings.lock().unwrap_or_else(|e| e.into_inner()) = settings.clone();
         if let Some(path) = &ears.setup.settings_path {
             let mut s = crate::settings::JarvisSettings::load_from(path);
@@ -696,6 +874,7 @@ impl Jarvis {
         // go); on again: start it.
         match (was.enabled, enabled) {
             (true, false) => {
+                self.close_conversation(Close::Off);
                 ears.generation.fetch_add(1, Ordering::SeqCst);
                 ears.control.stop.store(true, Ordering::SeqCst);
                 let me = Arc::clone(self);
@@ -741,6 +920,9 @@ impl Jarvis {
             vibe_client::jarvis::now_ms() + u64::from(minutes) * 60_000
         };
         ears.control.muted_until_ms.store(until, Ordering::SeqCst);
+        if until != 0 {
+            self.close_conversation(Close::Muted);
+        }
         self.hub.debug(
             DebugKind::Ears,
             &if until == 0 {

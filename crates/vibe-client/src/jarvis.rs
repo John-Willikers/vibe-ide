@@ -206,6 +206,10 @@ pub struct EarsView {
     /// He asked something and listens for the answer without the wake
     /// word (the follow-up window).
     pub follow_up: bool,
+    /// In a conversation: after "hey Jarvis" (or the hotkey) he takes
+    /// everything the user says without the wake word, until it ends
+    /// (dismissed, the brain is done, or quiet for a while).
+    pub conversation: bool,
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -248,8 +252,12 @@ pub struct EarsSettings {
     pub voice_threshold: f32,
     /// Transcripts less sure than this get "Say again?" (0 to 1).
     pub min_confidence: f32,
-    /// How long he listens for an answer after asking something.
+    /// How long he listens for a reply after speaking up on his own (a
+    /// reply opens a conversation).
     pub follow_up_secs: u32,
+    /// A conversation closes after this long without a word from the
+    /// user once he's done talking.
+    pub conversation_idle_secs: u32,
 }
 
 /// The push-to-talk hotkey's default.
@@ -264,6 +272,7 @@ impl Default for EarsSettings {
             voice_threshold: 0.5,
             min_confidence: 0.45,
             follow_up_secs: 8,
+            conversation_idle_secs: 20,
         }
     }
 }
@@ -810,6 +819,7 @@ mod tests {
         let e: EarsSettings = serde_json::from_str(r#"{"hotkey":"F9"}"#).unwrap();
         assert_eq!(e.hotkey, "F9");
         assert_eq!(e.follow_up_secs, 8);
+        assert_eq!(e.conversation_idle_secs, 20);
     }
 
     #[tokio::test]
