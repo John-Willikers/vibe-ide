@@ -31,7 +31,7 @@ pub use messages::*;
 pub use repo_health::*;
 
 /// Protocol version negotiated in [`ClientMsg::Hello`].
-pub const PROTOCOL_VERSION: u32 = 66;
+pub const PROTOCOL_VERSION: u32 = 67;
 
 /// Channel used for control messages not tied to a session.
 pub const GLOBAL_CHANNEL: u32 = 0;

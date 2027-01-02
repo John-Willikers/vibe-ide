@@ -17,7 +17,9 @@
 //! `agents` (the Agents tab's list: two background agents at work, two
 //! finished), `agent-thread` (one running agent's thread, as a
 //! conversation: its thinking, text and one line per tool) and
-//! `agent-thread-full` (the same with tool cards).
+//! `agent-thread-full` (the same with tool cards), and `media` (tool
+//! calls that read a picture, a PDF, an HTML page and an SVG, and a
+//! screenshot: previewed inline).
 
 use gpui::prelude::*;
 use gpui::{App, Bounds, Entity, TitlebarOptions, Window, WindowBounds, WindowOptions, px, size};
@@ -57,6 +59,7 @@ fn apply(scene: &str, c: &mut ChatView, window: &mut Window, cx: &mut Context<Ch
     let mut events = fixture::first_turn();
     match scene {
         "empty" => return,
+        "media" => events = fixture::media_turn(),
         "agents" | "agent-thread" | "agent-thread-full" => {
             let now = std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)
@@ -77,6 +80,7 @@ fn apply(scene: &str, c: &mut ChatView, window: &mut Window, cx: &mut Context<Ch
             }
             c.preview_scroll_top(cx);
         }
+        "media" => c.preview_scroll_top(cx),
         "attach" => {
             c.preview_attach("screenshot.png", fixture::demo_png(480, 300), cx);
             c.preview_attach("pasted-1.png", fixture::demo_png(200, 200), cx);

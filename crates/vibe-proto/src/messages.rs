@@ -4518,6 +4518,19 @@ pub struct ChatEntry {
     pub event: ChatEvent,
 }
 
+/// A viewable file in a [`ChatEvent::ToolResult`]: an image, a PDF, an
+/// HTML page or an SVG drawing.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ToolMedia {
+    /// `image/png`, `image/jpeg`, `image/gif`, `image/webp`,
+    /// `image/svg+xml`, `application/pdf` or `text/html`.
+    pub media_type: String,
+    /// The file's name (`a.png`) when it came from a file, else empty.
+    pub name: String,
+    #[serde(with = "serde_bytes")]
+    pub data: Vec<u8>,
+}
+
 /// One step of a chat-view conversation, normalized from Claude's
 /// stream-json output (or imported from its transcript when a session
 /// switches from the console to chat).
@@ -4568,6 +4581,11 @@ pub enum ChatEvent {
         /// The result's text (at most 16 KiB; images become `[image]`).
         content_text: String,
         parent_tool_use_id: Option<String>,
+        /// What the chat can show of the result besides its text: the
+        /// images and PDFs the tool returned, and the HTML / SVG file a
+        /// `Read` read (since protocol 67).
+        #[serde(default)]
+        media: Vec<ToolMedia>,
     },
     AssistantEnd {
         id: String,

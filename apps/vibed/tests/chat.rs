@@ -540,6 +540,7 @@ async fn console_to_chat_and_back() {
                 is_error: false,
                 content_text: "a.txt".into(),
                 parent_tool_use_id: None,
+                media: Vec::new(),
             },
             ChatEvent::TurnResult(r1.clone()),
         ]

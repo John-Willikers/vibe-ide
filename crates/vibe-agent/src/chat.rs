@@ -33,12 +33,14 @@
 use std::collections::{HashMap, HashSet};
 
 use serde_json::{Value, json};
-use vibe_proto::{AgentUsage, ChatEvent, ContentBlock, TurnResult};
+use vibe_proto::{AgentUsage, ChatEvent, ContentBlock, ToolMedia, TurnResult};
 
 /// Longest `input_json` / `content_text` / result text kept, in bytes.
 pub const MAX_TEXT: usize = 16 * 1024;
 /// Largest image accepted in a user message.
 pub const MAX_IMAGE_BYTES: usize = 5 * 1024 * 1024;
+/// Most [`ToolMedia`] bytes one tool result keeps (the rest is dropped).
+pub const MAX_TOOL_MEDIA_BYTES: usize = 8 * 1024 * 1024;
 /// Image types Claude accepts.
 pub const IMAGE_TYPES: [&str; 4] = ["image/png", "image/jpeg", "image/gif", "image/webp"];
 /// The user message Claude records when a turn is interrupted.
@@ -414,7 +416,7 @@ impl StreamParser {
                     }
                 }
                 Some("tool_result") => {
-                    let ev = tool_result(b, &parent);
+                    let ev = tool_result(b, &parent, line_file(v, "tool_use_result", blocks));
                     if let ChatEvent::ToolResult { tool_use_id, .. } = &ev {
                         // The tool's own sub-agent (if any) is done too.
                         self.close_children(tool_use_id, out);
@@ -603,7 +605,119 @@ fn tool_use(id: &str, b: &Value, parent: &Option<String>) -> Option<ChatEvent> {
     })
 }
 
-fn tool_result(b: &Value, parent: &Option<String>) -> ChatEvent {
+/// The `file` of a user line's tool result details (`tool_use_result` in
+/// stream-json, `toolUseResult` in transcripts), when the line carries
+/// just one tool result (else it's unclear whose they are).
+fn line_file<'a>(v: &'a Value, key: &str, blocks: &[Value]) -> Option<&'a Value> {
+    let results = blocks
+        .iter()
+        .filter(|b| b.get("type").and_then(Value::as_str) == Some("tool_result"))
+        .count();
+    (results == 1).then(|| v.get(key)?.get("file")).flatten()
+}
+
+/// What the chat can show of a tool result: its image and PDF blocks, or
+/// else the HTML / SVG file a `Read` read (`file` is its result details'
+/// `file`: the path and, for text, the content). At most
+/// [`MAX_TOOL_MEDIA_BYTES`] in all.
+fn tool_media(b: &Value, file: Option<&Value>) -> Vec<ToolMedia> {
+    let path = file.and_then(|f| f.get("filePath")).and_then(Value::as_str);
+    let name = path.map(file_name).unwrap_or_default();
+    let mut media = Vec::new();
+    let mut total = 0;
+    for p in b["content"].as_array().into_iter().flatten() {
+        if !matches!(
+            p.get("type").and_then(Value::as_str),
+            Some("image" | "document")
+        ) {
+            continue;
+        }
+        let src = &p["source"];
+        if src.get("type").and_then(Value::as_str) != Some("base64") {
+            continue;
+        }
+        let Some(data) = src["data"].as_str().and_then(base64_decode) else {
+            continue;
+        };
+        let Some(media_type) = str_field(src, "media_type").or_else(|| sniff_media(&data)) else {
+            continue;
+        };
+        total += data.len();
+        if total > MAX_TOOL_MEDIA_BYTES {
+            break;
+        }
+        media.push(ToolMedia {
+            media_type,
+            name: name.clone(),
+            data,
+        });
+    }
+    if !media.is_empty() || b.get("is_error").and_then(Value::as_bool) == Some(true) {
+        return media;
+    }
+    let (Some(file), Some(path)) = (file, path) else {
+        return media;
+    };
+    let Some(media_type) = page_type(path) else {
+        return media;
+    };
+    // The whole file: the result's copy when the Read took all of it.
+    let n = |k: &str| file.get(k).and_then(Value::as_u64);
+    let whole = n("startLine").unwrap_or(1) <= 1 && n("numLines") >= n("totalLines");
+    let data = match file.get("content").and_then(Value::as_str) {
+        Some(c) if whole => c.as_bytes().to_vec(),
+        _ => match std::fs::metadata(path) {
+            Ok(m) if m.len() as usize <= MAX_TOOL_MEDIA_BYTES => {
+                std::fs::read(path).unwrap_or_default()
+            }
+            _ => Vec::new(),
+        },
+    };
+    if !data.is_empty() && data.len() <= MAX_TOOL_MEDIA_BYTES {
+        media.push(ToolMedia {
+            media_type: media_type.into(),
+            name,
+            data,
+        });
+    }
+    media
+}
+
+/// The media type of a file the chat shows as a page or drawing, by
+/// extension.
+fn page_type(path: &str) -> Option<&'static str> {
+    let ext = path.rsplit_once('.')?.1.to_ascii_lowercase();
+    match ext.as_str() {
+        "html" | "htm" | "xhtml" => Some("text/html"),
+        "svg" => Some("image/svg+xml"),
+        _ => None,
+    }
+}
+
+/// The last component of a `/` or `\\` separated path.
+fn file_name(path: &str) -> String {
+    path.rsplit(['/', '\\']).next().unwrap_or(path).to_string()
+}
+
+/// The media type of image or PDF bytes, by their magic.
+fn sniff_media(data: &[u8]) -> Option<String> {
+    let t = if data.starts_with(b"\x89PNG") {
+        "image/png"
+    } else if data.starts_with(&[0xff, 0xd8, 0xff]) {
+        "image/jpeg"
+    } else if data.starts_with(b"GIF8") {
+        "image/gif"
+    } else if data.len() >= 12 && &data[..4] == b"RIFF" && &data[8..12] == b"WEBP" {
+        "image/webp"
+    } else if data.starts_with(b"%PDF") {
+        "application/pdf"
+    } else {
+        return None;
+    };
+    Some(t.into())
+}
+
+fn tool_result(b: &Value, parent: &Option<String>, file: Option<&Value>) -> ChatEvent {
     let text = match &b["content"] {
         Value::String(s) => s.clone(),
         Value::Array(parts) => parts
@@ -611,6 +725,7 @@ fn tool_result(b: &Value, parent: &Option<String>) -> ChatEvent {
             .map(|p| match p.get("type").and_then(Value::as_str) {
                 Some("text") => p["text"].as_str().unwrap_or_default().to_string(),
                 Some("image") => "[image]".to_string(),
+                Some("document") => "[document]".to_string(),
                 _ => String::new(),
             })
             .filter(|s| !s.is_empty())
@@ -624,6 +739,7 @@ fn tool_result(b: &Value, parent: &Option<String>) -> ChatEvent {
         is_error: b.get("is_error").and_then(Value::as_bool).unwrap_or(false),
         content_text: truncate(&text, MAX_TEXT),
         parent_tool_use_id: parent.clone(),
+        media: tool_media(b, file),
     }
 }
 
@@ -758,7 +874,11 @@ pub fn import_transcript<'a>(lines: impl IntoIterator<Item = &'a str>) -> Vec<Ch
                                         _ => blocks.push(ContentBlock::Text("[image]".into())),
                                     }
                                 }
-                                Some("tool_result") => results.push(tool_result(p, &None)),
+                                Some("tool_result") => results.push(tool_result(
+                                    p,
+                                    &None,
+                                    line_file(&v, "toolUseResult", parts),
+                                )),
                                 _ => {}
                             }
                         }
@@ -1089,6 +1209,7 @@ mod tests {
             is_error: false,
             content_text: "hello".into(),
             parent_tool_use_id: None,
+            media: Vec::new(),
         }));
         // The sub-agent's own message hangs off the Agent call.
         let sub = events
@@ -1432,6 +1553,121 @@ mod tests {
         assert_eq!(first_user_prompt(["not json", "{}"]), None);
     }
 
+    /// The `ToolResult`s of one stream-json line.
+    fn results_of(line: &str) -> Vec<ChatEvent> {
+        StreamParser::new()
+            .feed(line)
+            .0
+            .into_iter()
+            .filter(|e| matches!(e, ChatEvent::ToolResult { .. }))
+            .collect()
+    }
+
+    fn media_of(e: &ChatEvent) -> Vec<(String, String, Vec<u8>)> {
+        let ChatEvent::ToolResult { media, .. } = e else {
+            panic!("not a result: {e:?}")
+        };
+        media
+            .iter()
+            .map(|m| (m.media_type.clone(), m.name.clone(), m.data.clone()))
+            .collect()
+    }
+
+    #[test]
+    fn tool_result_images_and_pdfs_are_kept() {
+        let png = base64_encode(b"\x89PNGxx");
+        let jpg = base64_encode(&[0xff, 0xd8, 0xff, 1]);
+        let pdf = base64_encode(b"%PDF-1.7");
+        // A Read of a.png: the image has no media_type (sniffed).
+        let line = format!(
+            r#"{{"type":"user","message":{{"role":"user","content":[{{"type":"tool_result","tool_use_id":"t1","content":[{{"type":"image","source":{{"type":"base64","data":"{png}"}}}}]}}]}},"tool_use_result":{{"type":"image","file":{{"base64":"{png}","type":"image/png"}}}}}}"#
+        );
+        let r = results_of(&line);
+        assert_eq!(
+            media_of(&r[0]),
+            [("image/png".into(), String::new(), b"\x89PNGxx".to_vec())]
+        );
+        // A Read of a PDF's pages: text, then one JPEG per page.
+        let line = format!(
+            r#"{{"type":"user","message":{{"role":"user","content":[{{"type":"tool_result","tool_use_id":"t2","content":[{{"type":"text","text":"PDF pages extracted"}},{{"type":"image","source":{{"type":"base64","media_type":"image/jpeg","data":"{jpg}"}}}}]}}]}},"tool_use_result":{{"type":"parts","file":{{"filePath":"/d/s.pdf","count":1}}}}}}"#
+        );
+        let r = results_of(&line);
+        assert_eq!(
+            media_of(&r[0]),
+            [(
+                "image/jpeg".into(),
+                "s.pdf".into(),
+                vec![0xff, 0xd8, 0xff, 1]
+            )]
+        );
+        // A whole PDF: a document block.
+        let line = format!(
+            r#"{{"type":"user","message":{{"role":"user","content":[{{"type":"tool_result","tool_use_id":"t3","content":[{{"type":"text","text":"PDF file read"}},{{"type":"document","source":{{"type":"base64","media_type":"application/pdf","data":"{pdf}"}}}}]}}]}},"tool_use_result":{{"type":"pdf","file":{{"filePath":"C:\\d\\small.pdf"}}}}}}"#
+        );
+        let r = results_of(&line);
+        let ChatEvent::ToolResult { content_text, .. } = &r[0] else {
+            unreachable!()
+        };
+        assert_eq!(content_text, "PDF file read\n[document]");
+        assert_eq!(
+            media_of(&r[0]),
+            [(
+                "application/pdf".into(),
+                "small.pdf".into(),
+                b"%PDF-1.7".to_vec()
+            )]
+        );
+    }
+
+    #[test]
+    fn html_and_svg_reads_carry_the_file() {
+        // The whole file: the result's own copy.
+        let line = r#"{"type":"user","message":{"role":"user","content":[{"type":"tool_result","tool_use_id":"t","content":"1\t<h1>Hi</h1>"}]},"tool_use_result":{"type":"text","file":{"filePath":"/nowhere/p.html","content":"<h1>Hi</h1>","numLines":1,"startLine":1,"totalLines":1}}}"#;
+        assert_eq!(
+            media_of(&results_of(line)[0]),
+            [("text/html".into(), "p.html".into(), b"<h1>Hi</h1>".to_vec())]
+        );
+        // Part of it: read from disk.
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("logo.SVG");
+        std::fs::write(&path, "<svg>whole</svg>").unwrap();
+        let line = json!({
+            "type": "user",
+            "message": {"role": "user", "content": [
+                {"type": "tool_result", "tool_use_id": "t", "content": "1\t<svg>"}
+            ]},
+            "tool_use_result": {"type": "text", "file": {
+                "filePath": path.to_str().unwrap(), "content": "<svg>",
+                "numLines": 1, "startLine": 1, "totalLines": 3
+            }}
+        })
+        .to_string();
+        assert_eq!(
+            media_of(&results_of(&line)[0]),
+            [(
+                "image/svg+xml".into(),
+                "logo.SVG".into(),
+                b"<svg>whole</svg>".to_vec()
+            )]
+        );
+        // Transcripts name the details `toolUseResult`.
+        let t = r#"{"type":"user","uuid":"u","message":{"role":"user","content":[{"type":"tool_result","tool_use_id":"t","content":"1\t<p>"}]},"toolUseResult":{"type":"text","file":{"filePath":"/x/i.htm","content":"<p>"}}}"#;
+        assert_eq!(
+            media_of(&import_transcript([t])[0]),
+            [("text/html".into(), "i.htm".into(), b"<p>".to_vec())]
+        );
+        // Other files, errors and lines with two results carry nothing.
+        for line in [
+            r#"{"type":"user","message":{"role":"user","content":[{"type":"tool_result","tool_use_id":"t","content":"x"}]},"tool_use_result":{"type":"text","file":{"filePath":"/a/main.rs","content":"x"}}}"#,
+            r#"{"type":"user","message":{"role":"user","content":[{"type":"tool_result","tool_use_id":"t","is_error":true,"content":"x"}]},"tool_use_result":{"type":"text","file":{"filePath":"/a/p.html","content":"x"}}}"#,
+            r#"{"type":"user","message":{"role":"user","content":[{"type":"tool_result","tool_use_id":"t","content":"x"},{"type":"tool_result","tool_use_id":"u","content":"y"}]},"tool_use_result":{"type":"text","file":{"filePath":"/a/p.html","content":"x"}}}"#,
+        ] {
+            for r in results_of(line) {
+                assert!(media_of(&r).is_empty(), "{line}");
+            }
+        }
+    }
+
     #[test]
     fn transcript_import_keeps_conversation() {
         let lines = [
@@ -1478,7 +1714,8 @@ mod tests {
                     tool_use_id: m("t1"),
                     is_error: false,
                     content_text: m("line\n[image]"),
-                    parent_tool_use_id: None
+                    parent_tool_use_id: None,
+                    media: Vec::new(),
                 },
                 ChatEvent::AssistantStart {
                     id: m("m2"),

@@ -8,6 +8,8 @@
 //!   thread followed live);
 //! - [`tools`]: one-line tool-call summaries (pure);
 //! - [`attach`]: attachment validation and upload paths (pure);
+//! - [`media`]: what tool calls read or returned, previewed inline
+//!   (images, PDF pages, HTML pages);
 //! - [`logic`]: footer labels, composer decisions, the view switch (pure);
 //! - [`voice`]: voice provider presets and the level meter (pure);
 //! - [`view`]: the [`ChatView`] entity (sync, send, stop);
@@ -25,6 +27,7 @@ mod dictated;
 pub mod fixture;
 mod frame;
 pub mod logic;
+pub mod media;
 pub mod model;
 pub mod permissions;
 mod render;
@@ -40,7 +43,7 @@ use gpui::{App, actions};
 pub use agents::AgentsView;
 pub use composer::{Attachment, Composer, ComposerEvent, ComposerOptions, ComposerStatus};
 pub(crate) use render::file_chip;
-pub use view::{ChatView, ChatViewEvent};
+pub use view::{ChatView, ChatViewEvent, PageSource};
 
 actions!(
     vibe_chat,

@@ -4,7 +4,7 @@
 //! block, then a second turn still streaming. Used by the unit tests and
 //! by `examples/chat_preview.rs` (screenshots without a daemon).
 
-use vibe_proto::{AgentUsage, ChatEntry, ChatEvent, ContentBlock, TurnResult};
+use vibe_proto::{AgentUsage, ChatEntry, ChatEvent, ContentBlock, ToolMedia, TurnResult};
 
 /// The demo worktree path (tool paths are made relative to it).
 pub const WORKTREE: &str = "/home/dev/.worktrees/demo/session-1";
@@ -63,6 +63,14 @@ fn result(tid: &str, err: bool, out: &str, parent: Option<&str>) -> ChatEvent {
         is_error: err,
         content_text: out.into(),
         parent_tool_use_id: parent.map(Into::into),
+        media: Vec::new(),
+    }
+}
+fn media(t: &str, name: &str, data: Vec<u8>) -> ToolMedia {
+    ToolMedia {
+        media_type: t.into(),
+        name: name.into(),
+        data,
     }
 }
 fn summary(tid: &str, t: &str) -> ChatEvent {
@@ -97,6 +105,85 @@ fn include_path(dir: &Path, name: &str) -> io::Result<PathBuf> {
 ```
 
 All **14** config tests pass now. The fix is in `crates/vibe-config/src/lib.rs`."#;
+
+/// A turn whose tool calls read a picture, a PDF, an HTML page and an
+/// SVG drawing, and take a screenshot (their media shown inline).
+pub fn media_turn() -> Vec<ChatEvent> {
+    let w = WORKTREE;
+    let read = |tid: &str, path: &str| {
+        tool(
+            "mm",
+            tid,
+            "Read",
+            serde_json::json!({"file_path": format!("{w}/{path}")}),
+            None,
+        )
+    };
+    let with = |tid: &str, text: &str, m: Vec<ToolMedia>| ChatEvent::ToolResult {
+        tool_use_id: tid.into(),
+        is_error: false,
+        content_text: text.into(),
+        parent_tool_use_id: None,
+        media: m,
+    };
+    let svg = br##"<svg xmlns="http://www.w3.org/2000/svg" width="160" height="120"><rect width="160" height="120" rx="16" fill="#2b6cb0"/><circle cx="80" cy="60" r="36" fill="#f6e05e"/></svg>"##;
+    vec![
+        ChatEvent::UserMessage {
+            id: "um".into(),
+            blocks: vec![ContentBlock::Text(
+                "Look at the mockup, the spec and the landing page, then check the app.".into(),
+            )],
+        },
+        start("mm", None),
+        text("mm", "Let me look at them."),
+        read("t-png", "docs/mockup.png"),
+        with(
+            "t-png",
+            "[image]",
+            vec![media("image/png", "mockup.png", demo_png(640, 400))],
+        ),
+        read("t-pdf", "docs/spec.pdf"),
+        with(
+            "t-pdf",
+            "PDF file read: docs/spec.pdf\n[document]",
+            vec![media(
+                "application/pdf",
+                "spec.pdf",
+                super::media::demo_pdf(3),
+            )],
+        ),
+        read("t-html", "site/index.html"),
+        with(
+            "t-html",
+            "     1\t<!doctype html>",
+            vec![media(
+                "text/html",
+                "index.html",
+                b"<!doctype html><html><body><h1>Landing</h1><p>Hi.</p></body></html>".to_vec(),
+            )],
+        ),
+        read("t-svg", "assets/logo.svg"),
+        with(
+            "t-svg",
+            "     1\t<svg ...",
+            vec![media("image/svg+xml", "logo.svg", svg.to_vec())],
+        ),
+        tool(
+            "mm",
+            "t-shot",
+            "mcp__playwright__browser_take_screenshot",
+            serde_json::json!({}),
+            None,
+        ),
+        with(
+            "t-shot",
+            "Took the screenshot\n[image]",
+            vec![media("image/png", "", demo_png(900, 560))],
+        ),
+        text("mm", "The mockup and the page match; the spec has 3 pages."),
+        end("mm"),
+    ]
+}
 
 /// The first, finished turn.
 pub fn first_turn() -> Vec<ChatEvent> {

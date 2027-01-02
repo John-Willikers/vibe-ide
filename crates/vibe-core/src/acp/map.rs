@@ -425,6 +425,7 @@ impl AcpMapper {
             is_error: failed,
             content_text: truncate(&text, MAX_TEXT),
             parent_tool_use_id: None,
+            media: Vec::new(),
         });
         let event = if failed {
             "PostToolUseFailure"
@@ -778,6 +779,7 @@ mod tests {
                 is_error: true,
                 content_text: "boom".into(),
                 parent_tool_use_id: None,
+                media: Vec::new(),
             }
         );
     }

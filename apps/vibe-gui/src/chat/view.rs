@@ -43,8 +43,28 @@ pub enum ChatViewEvent {
     StayInChat,
     /// A send (uploads + `ChatSend`) finished, taken or not.
     SendFinished,
-    /// "Open as page" on a finished answer: its Markdown.
-    OpenPage(String),
+    /// "Open as page" on a finished answer (its Markdown), or a click on
+    /// a tool call's media preview (a ready page).
+    OpenPage(PageSource),
+}
+
+/// A tool result media's preview state ([`ChatView::media_slot`]).
+#[derive(Clone)]
+pub(super) enum MediaSlot {
+    Pending,
+    /// Prepared, with its pictures (a picture's, or a PDF's pages) made
+    /// into gpui images once.
+    Ready(Arc<super::media::Prepared>, Vec<Arc<Image>>),
+    Failed(SharedString),
+}
+
+/// What a page opened from the chat shows.
+#[derive(Debug, Clone)]
+pub enum PageSource {
+    /// Markdown, through the page kit.
+    Markdown(String),
+    /// A whole HTML document (sandboxed when shown).
+    Html(String),
 }
 
 /// An attachment on its way: inline image (`inline` media type) or upload.
@@ -94,6 +114,8 @@ pub struct ChatView {
     /// a changed input).
     pub(super) summaries:
         std::cell::RefCell<HashMap<String, (usize, std::rc::Rc<super::tools::ToolSummary>)>>,
+    /// Tool result media by (tool id, index), prepared in the background.
+    pub(super) media: std::cell::RefCell<HashMap<(String, usize), MediaSlot>>,
     // ---- composer ----
     /// The textarea, attachments and voice.
     pub(super) composer: Entity<Composer>,
@@ -184,6 +206,7 @@ impl ChatView {
             thumbs: HashMap::new(),
             pending_remeasure: Default::default(),
             summaries: Default::default(),
+            media: Default::default(),
             composer,
             composer_sub: None,
             sending: false,
@@ -548,6 +571,57 @@ impl ChatView {
         })
         .detach();
         None
+    }
+
+    /// Tool call `tool`'s media `ix` (`m`), drawn in list row `row`:
+    /// prepared on first ask (the row is re-measured once it's ready).
+    pub(super) fn media_slot(
+        &self,
+        tool: &str,
+        ix: usize,
+        m: &vibe_proto::ToolMedia,
+        row: usize,
+        cx: &mut Context<Self>,
+    ) -> MediaSlot {
+        let key = (tool.to_string(), ix);
+        if let Some(s) = self.media.borrow().get(&key) {
+            return s.clone();
+        }
+        self.media
+            .borrow_mut()
+            .insert(key.clone(), MediaSlot::Pending);
+        let m = m.clone();
+        let job = cx
+            .background_executor()
+            .spawn(async move { super::media::prepare(&m) });
+        cx.spawn(async move |this, cx| {
+            let prepared = job.await;
+            let _ = this.update(cx, |this, cx| {
+                let slot = match prepared {
+                    Ok(p) => {
+                        let pictures = match &p {
+                            super::media::Prepared::Picture(p) => std::slice::from_ref(p),
+                            super::media::Prepared::Pdf { pages, .. } => pages.as_slice(),
+                            super::media::Prepared::Html { .. } => &[],
+                        };
+                        let images = pictures
+                            .iter()
+                            .map(|p| Arc::new(Image::from_bytes(p.format, p.bytes.to_vec())))
+                            .collect();
+                        MediaSlot::Ready(Arc::new(p), images)
+                    }
+                    Err(e) => {
+                        log::info!("chat: can't show tool media: {e:#}");
+                        MediaSlot::Failed(format!("{e:#}").into())
+                    }
+                };
+                this.media.borrow_mut().insert(key, slot);
+                this.remeasure_row(row, cx);
+                cx.notify();
+            });
+        })
+        .detach();
+        MediaSlot::Pending
     }
 
     // ---- composer ----------------------------------------------------------
