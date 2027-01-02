@@ -281,6 +281,49 @@ fn balloon(s: &State, title: &str, text: &str) {
     unsafe { Shell_NotifyIconW(NIM_MODIFY, &nid) };
 }
 
+/// A 1×1, fully transparent, click-through window titled "Vibe Jarvis",
+/// owned by the hidden tray window (so it's not on the taskbar), that
+/// never takes focus. It exists so OBS's "Application Audio Capture"
+/// lists vibe-jarvis.exe: OBS only offers processes with a visible,
+/// non-tool, top-level window.
+unsafe fn audio_window(hinst: windows_sys::Win32::Foundation::HINSTANCE, owner: HWND) {
+    let class = wide("VibeJarvisAudio");
+    let mut wc: WNDCLASSW = unsafe { std::mem::zeroed() };
+    wc.lpfnWndProc = Some(DefWindowProcW);
+    wc.hInstance = hinst;
+    wc.lpszClassName = class.as_ptr();
+    unsafe { RegisterClassW(&wc) };
+    let title = wide("Vibe Jarvis");
+    let hw = unsafe {
+        CreateWindowExW(
+            WS_EX_LAYERED | WS_EX_TRANSPARENT | WS_EX_NOACTIVATE,
+            class.as_ptr(),
+            title.as_ptr(),
+            WS_POPUP,
+            0,
+            0,
+            1,
+            1,
+            owner,
+            std::ptr::null_mut(),
+            hinst,
+            std::ptr::null(),
+        )
+    };
+    if hw.is_null() {
+        log::warn!(
+            "the window for OBS audio capture: {}",
+            std::io::Error::last_os_error()
+        );
+        return;
+    }
+    unsafe {
+        SetLayeredWindowAttributes(hw, 0, 0, LWA_ALPHA);
+        ShowWindow(hw, SW_SHOWNOACTIVATE);
+    }
+    log::info!("window for OBS audio capture: \"Vibe Jarvis\" (vibe-jarvis.exe)");
+}
+
 /// Run the tray until Quit. `commands` reaches the core.
 pub fn run(
     ui: Arc<TrayUi>,
@@ -327,6 +370,7 @@ pub fn run(
                 std::io::Error::last_os_error()
             );
         }
+        audio_window(hinst, hwnd);
         let state = State {
             ui: Arc::clone(&ui),
             commands,
