@@ -72,13 +72,31 @@ the GUI's Jarvis panel; when it can't talk, answers are toasts.
   picked (cpal); Stop talking (tray, panel) cuts the current one and drops
   the queue. Kokoro runs through sherpa-onnx's offline TTS, loaded at
   runtime from the same `sherpa-onnx-c-api` / `onnxruntime` libraries as
-  live dictation (`crates/vibe-voice/src/tts.rs`); its model (Kokoro
-  82M v0.19 int8, English, 11 voices, plus the US lexicon: about 105 MB)
-  is downloaded once at start into the voice models folder
-  (`…\Vibe IDE\models\tts-kokoro-int8-en-v0_19`). The default voice is
-  `bm_george` (a British man). When nothing can speak (the model missing,
-  no audio device), answers go to toasts and the panel, he says so once,
-  and the tray tooltip and menu show why.
+  live dictation (`crates/vibe-voice/src/tts.rs`); its model is Kokoro
+  82M v1.0, full precision (sherpa-onnx's `kokoro-multi-lang-v1_0`: a
+  350 MB download, about 366 MB unpacked: the model, its voices and the
+  US and British lexicons; the Chinese dictionaries and espeak-ng data
+  stay in the archive), downloaded once at start into the voice models
+  folder (`…\Vibe IDE\models\tts-kokoro-multi-lang-v1_0`; the old
+  v0.19 int8 folder, `tts-kokoro-int8-en-v0_19`, is deleted once it is
+  in). The Voice tab lists its 28 English voices, best graded first
+  (Kokoro's own VOICES.md grades); the default is `am_michael` (Michael,
+  an American man: C+, with `am_fenrir` and `am_puck` the best graded
+  male voices; `af_heart`, the best overall at A, is one pick away).
+  Words become phonemes in `crates/vibe-voice/src/g2p.rs`, not in
+  sherpa-onnx (whose lookup silently skips every word its lexicon lacks:
+  "wants", "Godot", every number): the voice's US or British lexicon,
+  misaki's `-s` / `-ed` / `-ing` rules, contractions, acronyms spelled,
+  unknown words split into known pieces. Before that the text is cleaned
+  for the ear (`src/voice/text.rs`: no markdown, code, links, paths or
+  ids; `#212` as "issue two hundred twelve"; numbers, times, versions,
+  "vs", "e.g." in words) and cut into sentences, made one at a time while
+  the one before plays (the first sound of a long brief comes in about a
+  third of a second; 150 ms more after a sentence, 550 ms after a
+  paragraph). About four times faster than real time on a desktop CPU
+  (four threads). When nothing can speak (the model missing, no audio
+  device), answers go to toasts and the panel, he says so once, and the
+  tray tooltip and menu show why.
 - ElevenLabs (#213), optional: `src/voice/elevenlabs.rs` on
   `crates/vibe-voice/src/elevenlabs.rs` (ElevenLabs' streaming TTS:
   `POST /v1/text-to-speech/<voice>/stream?output_format=pcm_24000`, the
@@ -160,7 +178,10 @@ the GUI's Jarvis panel; when it can't talk, answers are toasts.
   sentences), tell me more ("tell me more about X", "break it down": a
   drill into X from the last answer). The brain puts what is said between
   `<spoken>` tags and the full answer after it; the panel shows the full
-  text.
+  text. The system prompt (`src/brain.rs`) has the spoken part written
+  for the ear: the answer first, short sentences, contractions, no lists,
+  parentheses, abbreviations, symbols or issue numbers, a little Cajun
+  flavour and "boss" at most once a reply.
 - The pipe: `\\.\pipe\vibe-jarvis-<user>` on Windows (only your user can
   open it), `$XDG_RUNTIME_DIR/.vibe-jarvis.sock` elsewhere;
   `VIBE_JARVIS_ENDPOINT` overrides it. Its messages are in
@@ -184,7 +205,7 @@ the GUI's Jarvis panel; when it can't talk, answers are toasts.
 | Brain's folder (system prompt, MCP config) | `%LOCALAPPDATA%\Vibe IDE\jarvis` |
 | Gist cards | `%LOCALAPPDATA%\Vibe IDE\jarvis\gists\<host>\<session>.json` |
 | Settings (start with Windows, the voice) | `%APPDATA%\vibe-ide\jarvis.json` |
-| Kokoro voice model | `%LOCALAPPDATA%\Vibe IDE\models\tts-kokoro-int8-en-v0_19` |
+| Kokoro voice model | `%LOCALAPPDATA%\Vibe IDE\models\tts-kokoro-multi-lang-v1_0` |
 | Ears' models (wake word, voice check; the recognizer is live dictation's) | `%LOCALAPPDATA%\Vibe IDE\models\ears-*`, `streaming-zipformer-en-2023-06-26` |
 | The user's voiceprint | `%LOCALAPPDATA%\Vibe IDE\jarvis\voiceprint.json` |
 | Start with Windows | `HKCU\Software\Microsoft\Windows\CurrentVersion\Run`, value `Vibe Jarvis` |
@@ -209,9 +230,19 @@ the GUI's Jarvis panel; when it can't talk, answers are toasts.
   transcript search, sub-agents from the recorded
   `tests/fixtures/stream-json/background-agents.jsonl`.
 - Kokoro for real: `cargo run --release -p vibe-voice --no-default-features
-  --features tts --example tts_say -- "Morning, boss." out.wav [voice 0-10]`
-  (downloads the model, writes a WAV); `VIBE_TEST_KOKORO_DIR=<model dir>
-  cargo test -p vibe-voice --features tts -- --ignored kokoro_speaks`.
+  --features tts --example tts_say -- "Morning, boss." out.wav [voice]`
+  (a name like `am_michael` or a speaker id; downloads the model, writes
+  a WAV, prints the real-time factor; `TTS_SAY_RAW=1` for sherpa-onnx's
+  own lookup, to hear what it skips); `VIBE_TEST_KOKORO_DIR=<model dir>
+  cargo test -p vibe-voice --features tts -- --ignored kokoro_speaks`;
+  the whole speaker (cleaner, sentences, lexicon, Kokoro):
+  `VIBE_MODELS_DIR=<models dir> VIBE_TEST_WAV=brief.wav cargo test
+  --release -p vibe-jarvis --lib -- --ignored real_kokoro --nocapture`
+  (prints when the first sound was ready; feed the WAV to `whisper_bench`
+  to check it's understood). `src/voice/text.rs` and `g2p.rs` have unit
+  tests for the cleaner, the sentence splitter and the lexicon rules;
+  `speaker.rs` checks with a fake engine that the first sentence plays
+  before the second is made.
 - The ears: `tests/ears_fake.rs` (every `cargo test`): the decisions on
   fake engines (tones for voices): the user's wake answered, another
   voice dropped, lines about him ignored, a mumble gets "Say again?" and
@@ -300,11 +331,18 @@ Jarvis" on the last page, or start "Vibe Jarvis" from the Start menu).
 ### The voice (#207)
 
 10. First start: the panel's voice line says "Downloading the Kokoro voice
-    model…" with a percentage, then "My voice is in, boss." is spoken.
+    model…" with a percentage (350 MB), then "My voice is in, boss." is
+    spoken. `%LOCALAPPDATA%\Vibe IDE\models\tts-kokoro-int8-en-v0_19`
+    is gone afterwards.
 11. With headphones as the default output: ask "what's going on?". He
-    answers out loud in Kokoro's voice (a British man) in about 30-60 s,
-    no toast; the panel has the full text (with the names and numbers he
-    didn't say).
+    answers out loud in Kokoro's voice (Michael, an American man) in
+    about 30-60 s, starting within a second, no toast; the panel has the
+    full text (with the names and numbers he didn't say).
+    - The new voice sounds natural through headphones: no robotic
+      monotone, no words dropped (names like "Godot", numbers, "wants"),
+      no markdown, paths or ids read out, a short pause between sentences
+      and a longer one between paragraphs, no gap or click between
+      sentences. Try `af_heart` and `am_fenrir` too.
 12. "Give me the short and skinny": two sentences. "Tell me more about
     the server": a drill into that part of the last answer.
 13. During a long brief, right-click the tray icon: "Stop talking" stops
@@ -313,7 +351,7 @@ Jarvis" on the last page, or start "Vibe Jarvis" from the Start menu).
     the next answer uses them; restart Jarvis: still picked. Turn "Talk
     out loud" off: answers are toasts again.
 15. Without the model: quit Jarvis, rename
-    `%LOCALAPPDATA%\Vibe IDE\models\tts-kokoro-int8-en-v0_19` and unplug
+    `%LOCALAPPDATA%\Vibe IDE\models\tts-kokoro-multi-lang-v1_0` and unplug
     the network, start Jarvis: answers are toasts and in the panel; one
     "I can't talk right now, boss…" notice; the tray tooltip says he can't
     talk and the menu says why. Rename it back and restart: he talks.
