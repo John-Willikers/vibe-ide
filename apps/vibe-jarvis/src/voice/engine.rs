@@ -476,8 +476,8 @@ pub(crate) mod tests {
         })
         .unwrap();
         assert_eq!(s.engine, LOCAL_ENGINE);
-        // Words (their lengths), then 100 ms and 550 ms of silence at 24 kHz.
-        assert_eq!(got, [3, 3, 2_400, 5, 13_200, 4]);
+        // Words (their lengths), then 100 ms and a paragraph of silence at 24 kHz.
+        assert_eq!(got, [3, 3, 2_400, 5, 24 * PARAGRAPH_PAUSE_MS as usize, 4]);
         let said: Vec<String> = local
             .said
             .lock()

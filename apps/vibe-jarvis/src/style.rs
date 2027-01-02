@@ -8,7 +8,7 @@
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
 pub enum Style {
     /// The brief (default): decisions, what needs the user, costs, risks,
-    /// what's next; no plumbing. About 30-60 s spoken.
+    /// what's next (only what matters); no plumbing. About 15-30 s spoken.
     #[default]
     Brief,
     /// The short and skinny: two sentences.

@@ -564,9 +564,11 @@ mod tests {
             voice_text(&v),
             "Voice: Downloading the Kokoro voice model… 40%"
         );
+        // From the 1.2× default.
         let s = VoiceSettings::default();
-        assert_eq!(step_speed(&s, true).speed, 1.1);
-        assert_eq!(step_speed(&step_speed(&s, false), false).speed, 0.8);
+        assert_eq!(s.speed, VoiceSettings::DEFAULT_SPEED);
+        assert_eq!(step_speed(&s, true).speed, 1.3);
+        assert_eq!(step_speed(&step_speed(&s, false), false).speed, 1.0);
         let fast = VoiceSettings {
             speed: 2.0,
             ..s.clone()

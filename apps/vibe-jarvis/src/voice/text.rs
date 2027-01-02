@@ -4,11 +4,11 @@
 //! pieces the speaker synthesizes one after another, each with the pause
 //! that follows it.
 
-/// Extra silence after a sentence (Kokoro leaves about 0.2 s of its own
-/// around each piece).
-pub const SENTENCE_PAUSE_MS: u32 = 150;
-/// Extra silence after a paragraph.
-pub const PARAGRAPH_PAUSE_MS: u32 = 550;
+/// Extra silence after a sentence: Kokoro leaves about 0.2 s of its own
+/// around each piece, so a sentence gap is about a quarter second.
+pub const SENTENCE_PAUSE_MS: u32 = 40;
+/// Extra silence after a paragraph (about 0.4 s in all).
+pub const PARAGRAPH_PAUSE_MS: u32 = 200;
 
 /// Pieces shorter than this are joined to the next one: Kokoro sounds
 /// weak on very short utterances ("Yes." alone).
