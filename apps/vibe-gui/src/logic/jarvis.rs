@@ -2,8 +2,8 @@
 //! over its pipe ([`vibe_client::jarvis`]): pure, unit tested.
 
 use vibe_client::jarvis::{
-    BrainState, ConvEntry, DebugEntry, DebugKind, EarsState, EarsView, Event, Health, HostState,
-    JobState, JobView, PanelState, Status, VoiceSettings, VoiceState, VoiceView, Who,
+    BrainState, ConvEntry, DebugEntry, DebugKind, EarsSettings, EarsState, EarsView, Event, Health,
+    HostState, JobState, JobView, PanelState, Status, VoiceSettings, VoiceState, VoiceView, Who,
 };
 use vibe_proto::ProjectInfo;
 
@@ -257,6 +257,25 @@ pub fn with_elevenlabs(
         s.voice = v;
     }
     s
+}
+
+/// `base` with the Ears tab's cloud speech-to-text key fields: the key
+/// and the variable naming it (empty: none).
+pub fn with_cloud_stt(base: &EarsSettings, key: &str, key_env: &str) -> EarsSettings {
+    let opt = |s: &str| Some(s.trim().to_string()).filter(|s| !s.is_empty());
+    let mut s = base.clone();
+    s.cloud_stt.api_key = opt(key);
+    s.cloud_stt.api_key_env = opt(key_env);
+    s
+}
+
+/// The Ears tab's line about what hears his lines.
+pub fn stt_text(e: &EarsView) -> String {
+    if e.stt.trim().is_empty() {
+        "Speech to text: not known yet.".into()
+    } else {
+        format!("Speech to text now: {}.", e.stt.trim())
+    }
 }
 
 /// `1.2×`.
@@ -638,6 +657,30 @@ mod tests {
         // The key never shows in a debug print.
         let s = with_elevenlabs(&base, "sk_secret", "", "");
         assert!(!format!("{s:?}").contains("sk_secret"));
+    }
+
+    #[test]
+    fn cloud_stt_fields_fill_the_settings() {
+        let base = EarsSettings {
+            stt: vibe_client::jarvis::SttChoice::Cloud,
+            ..Default::default()
+        };
+        let s = with_cloud_stt(&base, " sk-or-1 ", "");
+        assert_eq!(s.cloud_stt.api_key.as_deref(), Some("sk-or-1"));
+        assert_eq!(s.cloud_stt.api_key_env, None);
+        let s = with_cloud_stt(&s, "", "MY_STT_KEY");
+        assert_eq!(s.cloud_stt.api_key, None);
+        assert_eq!(s.cloud_stt.api_key_env.as_deref(), Some("MY_STT_KEY"));
+        assert!(!format!("{:?}", with_cloud_stt(&base, "sk-secret", "")).contains("sk-secret"));
+        let e = EarsView {
+            stt: "local (dictation is local)".into(),
+            ..Default::default()
+        };
+        assert_eq!(
+            stt_text(&e),
+            "Speech to text now: local (dictation is local)."
+        );
+        assert!(stt_text(&EarsView::default()).contains("not known"));
     }
 
     #[test]

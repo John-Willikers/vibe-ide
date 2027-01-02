@@ -173,9 +173,37 @@ toasts.
   (`listener.rs`). On every chunk: an energy VAD (`vad.rs`) and the
   sherpa-onnx keyword spotter (`crates/vibe-voice/src/kws.rs`, the 3.3M
   GigaSpeech Zipformer, about 17 MB) for "hey Jarvis" / "yo Jarvis" (and,
-  while he talks, "Jarvis, stop" / "hold up"). After a wake the streaming
-  Zipformer of live dictation transcribes from just before the wake word
-  until a second of silence. Every utterance then goes through, in order
+  while he talks, "Jarvis, stop" / "hold up"). After a wake the line is
+  transcribed from just before the wake word (the ring buffer's pre-roll)
+  by the speech to text picked in the Ears tab (`ears/stt.rs`,
+  `jarvis.json`'s `ears.stt`): "Same as dictation" (the default: the
+  GUI's live dictation engine and key, read from `gui.json`'s `voice`
+  section with the same key rules, so a cloud dictation there means the
+  cloud here), "Cloud (own key)" (`ears.cloud_stt`: a model of
+  `vibe_voice::cloud::CLOUD_MODELS`, Scribe on OpenRouter by default or
+  AssemblyAI, its endpoint, the key or a variable naming it) or "Local"
+  (the streaming Zipformer of live dictation, offline). A cloud line
+  streams to the service on a thread of its own (`CloudStt`, over
+  `vibe_voice::cloud::CloudStream`: the ring buffer holds the audio while
+  it connects) and ends on the service's own end of turn (Scribe's
+  `committed_transcript` with `commit_strategy=vad`, AssemblyAI's
+  formatted `end_of_turn`) once another 0.25 s passed without talk and
+  there was at least 0.5 s of quiet (2.5 s of quiet ends it whatever the
+  service says); one session per line (the ring buffer hides the
+  connection time, and AssemblyAI bills a session's whole length). A cloud
+  that fails (no key, a refused key, no network, a dropped session) hears
+  nothing of the line: the local recognizer hears all of it from its start,
+  silently, the Debug log saying "the cloud speech to text failed: this
+  line is heard locally" and why. A local line ends after 1.4 s of quiet
+  (pauses mid-sentence run 0.6 to 1.2 s). Privacy stays as it was: the
+  wake word spotter, the VAD and the voice check always run on the PC,
+  and audio only goes to the cloud for a line the wake word, the hotkey,
+  a conversation or a follow-up window started (those two need a
+  voiceprint); never while he's idle. Each "heard:" line in the Debug log
+  says which transcriber heard it ("heard by cloud: ElevenLabs Scribe v3
+  Live (its end of turn)", "heard by local: Zipformer") and how long after
+  the speech ended the text came; "speech to text: …" notes a change (the
+  Ears tab shows the current one). Every utterance then goes through, in order
   (`mod.rs`, each step in the Debug log): the voice check (CAM++ speaker
   embeddings, `crates/vibe-voice/src/speaker_id.rs`, about 28 MB, against
   the voiceprint from enrollment; under 0.5: "ignored: another voice";
@@ -193,7 +221,7 @@ toasts.
   Conversation mode (`conversation.rs`): the wake word, the hotkey, or a
   reply after he spoke up on his own opens a conversation ("conversation
   opened" in the Debug log). While it's open every utterance is taken
-  without the wake word (a voiced frame starts it, a second of silence
+  without the wake word (a voiced frame starts it, the same end of line
   ends it, as after a wake) and he keeps listening after each answer. It
   is still only the user: the voice check runs on every line (and fails
   closed), and "talking to me?" runs too, with the default flipped: a line
@@ -218,15 +246,36 @@ toasts.
   doesn't run out while a line of the user's is being answered); and on
   mute, the ears turned off, enrollment or a lost microphone. A
   conversation line heard just before it closed is dropped ("ignored: the
-  conversation closed"); the brain gets one line at a time. He never
-  captures while he talks (headphones, no echo cancellation): only the
-  barge-in phrases cut in, and "hold up" / "Jarvis, stop" stop him but
-  keep the conversation open (a barge-in's second of silence counts from
-  when he stops); a line he starts talking over ends right there, his
-  voice never in it. No conversation while muted (the hotkey is one-shot
+  conversation closed"); the brain gets one line at a time. While he
+  talks only the user's voice cuts in (see barge-in below); "hold up" /
+  "Jarvis, stop" stop him but keep the conversation open (a line started
+  over him counts its quiet from when he stops). No conversation while muted (the hotkey is one-shot
   then), nor before enrollment: without a voiceprint every line needs the
   wake word, and replies without it are "ignored: no voiceprint,
-  conversation lines need one". The
+  conversation lines need one". The line without the wake word starts at
+  the start of its run of talk (up to 4 s back), so talk that began as he
+  stopped keeps its first words.
+  Barge-in (the user wears headphones: his voice isn't on the
+  microphone): while he talks, plain talk in the user's voice stops him
+  (`Speaker::stop()`) and is heard as the user's next line from its very
+  start (the ring buffer): after 0.4 s of a run of talk its voice is
+  checked (on at least the last second of audio) against the barge-in
+  threshold (0.8 × the voice threshold), again after 0.8 and 1.2 s;
+  "barge-in: you talked over him (voice 0.62, after 0.4 s of talk)" in
+  the Debug log, or "barge-in ignored: talk in another voice while he
+  talked (0.14 < 0.40)" (the TV, a friend on Discord: he goes on). Such a
+  line is held to the barge-in threshold. "Hold up" / "stop" / "wait" on
+  their own then just stop him and he listens on; anything longer is the
+  user's next line. Only with a voiceprint, never while muted. The
+  spotted phrases still work too ("Jarvis, stop" / "hold up" stop him and
+  listen, "hey Jarvis" while he talks is a call); spotted inside a line
+  that already cut in, "hold up" drops the line and listens, "hey Jarvis"
+  makes it a call. He never cuts the user off: when he starts talking (an
+  answer to the line before, "Yes, boss?") while the user is still in a
+  line (under 0.7 s since their last word), he stops and the line goes on
+  ("he started talking while you were: he stops, your line goes on"); only
+  a line the user had finished (quiet for longer) ends right there, his
+  voice never in it. In a conversation the
   tray tooltip says "in a conversation", the Ears tab "listening
   (conversation…)". Outside a conversation, after he speaks up on his own
   he listens `follow_up_secs` (8) for a reply without the wake word; a
@@ -338,9 +387,18 @@ toasts.
   to Dale" ignored with it still open, "fuck off" / "that's all" / "later
   Jarvis" close it, the brain's `<end/>` closes it unless he asked a
   question, a quiet spell closes it (on the microphone's clock), mute
-  closes it, barge-in keeps it and talk while he speaks isn't heard, the
-  announcer waits for it to close and a reply to an announcement opens
-  one. `tests/ears.rs` plays WAV clips
+  closes it, the announcer waits for it to close and a reply to an
+  announcement opens one; barge-in: plain talk in the user's voice stops
+  him and its line keeps its first words, "hold up" on its own stops him
+  and he listens on, another voice talking over him doesn't stop him;
+  no cut-offs: his talk starting mid-line stops him and the line goes on
+  to its end, a pause mid-sentence doesn't split a line (the fakes are in
+  `tests/common/fake_ears.rs`). `tests/ears_cloud.rs`: the cloud speech
+  to text against a local mock WebSocket server speaking Scribe's and
+  AssemblyAI's protocols (turns from the PCM it gets): lines heard by the
+  cloud on its end of turn, no connection at all before the wake word,
+  a refused key or no service falls back to local for the line (all of
+  it), a pause mid-sentence stays one line. `tests/ears.rs` plays WAV clips
   (`tests/fixtures/ears/`, made by `scripts/jarvis-ears-fixtures.sh`:
   Kokoro voices stand in for the user and for others) into the real
   engines; it downloads the models (~115 MB) once, so it's ignored by
@@ -501,10 +559,11 @@ Jarvis" on the last page, or start "Vibe Jarvis" from the Start menu).
     for 20 s after he finishes: "conversation closed: idle". Ask something
     he can fully handle ("is the server up?"): he may end it himself
     ("conversation closed: the brain ended it"), never right after asking
-    you something. While he answers in a conversation, talk over him
-    (not "hold up"): nothing is captured; "hold up" stops him and the
-    conversation stays open. A session finishing mid-conversation is
-    announced only after it closes.
+    you something. While he answers in a conversation, talk over him:
+    he stops within about half a second and answers what you said (the
+    Debug log: "barge-in: you talked over him (voice 0.xx…)"); "hold up"
+    stops him and the conversation stays open. A session finishing
+    mid-conversation is announced only after it closes.
 25. During a long brief, "hold up" (or "Jarvis, stop"): he stops
     mid-sentence and listens. "Hey Jarvis, never mind" while he talks:
     he stops and says nothing.
@@ -525,6 +584,37 @@ Jarvis" on the last page, or start "Vibe Jarvis" from the Start menu).
     exclusive control", then start a recorder that uses it): grey icon
     and "only silence" / "couldn't open" in the Ears tab; close that app:
     it recovers by itself.
+
+### Ears round 2: cloud speech to text, barge-in, no cut-offs
+
+29a. With cloud dictation set up in the GUI (Settings > Voice: the cloud
+    engine and an OpenRouter key), the Ears tab says "Speech to text now:
+    cloud: ElevenLabs Scribe v3 Live (the dictation settings)". "Hey
+    Jarvis, what's running?" in your own accent: the Debug log's "heard:"
+    line says "heard by cloud: ElevenLabs Scribe v3 Live (its end of
+    turn)" and the text comes about a second or two after you stop
+    (Scribe waits for its own pause); the words are dictation quality.
+29b. Nothing leaves the PC while he's idle: with a network monitor
+    (Resource Monitor > Network, vibe-jarvis.exe), talk for a minute
+    without the wake word: no connection to openrouter.ai; say "hey
+    Jarvis": one opens for the line and closes after it.
+29c. Ears tab > Speech to text > Cloud (own key): pick AssemblyAI, paste
+    an AssemblyAI key, Save: the line says "cloud: AssemblyAI (own key,
+    not OpenRouter) (Jarvis's own key)" and lines are heard by it. Put a
+    wrong key in and Save: the next line is still answered (heard
+    locally), the Debug log says "the cloud speech to text failed: this
+    line is heard locally" with the 401. Pull the network cable: the
+    same, silently. Local (offline): the Zipformer as before.
+29d. While he reads a long answer, just talk ("actually, check the build
+    first"): he stops within about half a second and answers that, your
+    first words included. Say only "hold up" (or "wait"): he stops and
+    listens. Play a podcast or have someone talk over him: he goes on
+    (the Debug log: "barge-in ignored: talk in another voice").
+29e. Ask something with a pause in the middle ("what about the... (one
+    second) ...the server in the closet?"): one line, not two. Start a
+    second question right after the first, before he answers: he doesn't
+    talk over you (if he starts, he stops: "he started talking while you
+    were: he stops, your line goes on"), and both get answered.
 
 ### Speaking up (#211)
 
