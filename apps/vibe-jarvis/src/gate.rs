@@ -59,11 +59,13 @@ const KEEP_LINES: usize = 16;
 
 /// Why `text` (a prompt, an answer, a command to allow) is risky: it
 /// deletes files, force-pushes or throws work away. `None` when it looks
-/// harmless.
+/// harmless. A risk said with a no right before it in the same clause
+/// ("no force push", "don't delete anything", "tell it not to rm -rf")
+/// isn't one ([`negated_at`]); any other mention of it still is.
 pub fn risky_text(text: &str) -> Option<&'static str> {
     let t = text.to_lowercase();
     let squashed: String = t.split_whitespace().collect::<Vec<_>>().join(" ");
-    let has = |needles: &[&str]| needles.iter().any(|n| squashed.contains(n));
+    let has = |needles: &[&str]| needles.iter().any(|n| mentions(&squashed, n, false));
     if has(&[
         "push --force",
         "push -f",
@@ -88,7 +90,7 @@ pub fn risky_text(text: &str) -> Option<&'static str> {
         "unlink",
         "shred",
     ]) {
-        return Some("it deletes files");
+        return Some(DELETES_FILES);
     }
     if has(&[
         "reset --hard",
@@ -100,16 +102,67 @@ pub fn risky_text(text: &str) -> Option<&'static str> {
         "drop table",
         "drop database",
     ]) {
-        return Some("it throws work away");
+        return Some(THROWS_WORK_AWAY);
     }
-    let w = words(&t);
-    let any = |list: &[&str]| w.iter().any(|x| list.contains(&x.as_str()));
-    if any(&[
+    if [
         "delete", "deletes", "deleting", "wipe", "wiping", "erase", "erasing", "purge", "nuke",
-    ]) {
-        return Some("it deletes files");
+    ]
+    .iter()
+    .any(|n| mentions(&squashed, n, true))
+    {
+        return Some(DELETES_FILES);
     }
     None
+}
+
+/// [`risky_text`]'s reason for a command or words that delete files.
+pub const DELETES_FILES: &str = "it deletes files";
+/// [`risky_text`]'s reason for one that throws work away.
+pub const THROWS_WORK_AWAY: &str = "it throws work away";
+
+/// `text` (lowercase) has `needle` somewhere not negated (`word`: only as
+/// a whole word).
+fn mentions(text: &str, needle: &str, word: bool) -> bool {
+    text.match_indices(needle).any(|(at, _)| {
+        let end = at + needle.len();
+        let alnum = |c: Option<char>| c.is_some_and(char::is_alphanumeric);
+        if word && (alnum(text[..at].chars().next_back()) || alnum(text[end..].chars().next())) {
+            return false;
+        }
+        !negated_at(&text[..at])
+    })
+}
+
+/// Negations that take back the risk said right after them.
+const NEGATIONS: [&str; 12] = [
+    "no", "not", "dont", "never", "without", "avoid", "cant", "cannot", "wont", "shouldnt",
+    "mustnt", "nothing",
+];
+
+/// Words allowed between a negation and the risk ("not to delete", "don't
+/// ever force push", "no need to delete").
+const NEGATION_GAP: [&str; 8] = ["to", "ever", "any", "a", "the", "need", "you", "please"];
+
+/// What comes before a risk (`before`) ends in a negation of it: in the
+/// same clause (a `.`, `,`, `;`, `:`, `!`, `?`, line break or `&&` / `|`
+/// cuts it, so "no, rm -rf ~" and "no tests. rm -rf ~" stay risky), with at
+/// most two [`NEGATION_GAP`] words between.
+pub fn negated_at(before: &str) -> bool {
+    let clause = before
+        .rfind(|c: char| matches!(c, '.' | ',' | ';' | ':' | '!' | '?' | '\n' | '&' | '|'))
+        .map_or(before, |i| &before[i + 1..]);
+    let w = words(clause);
+    let mut gap = 0;
+    for x in w.iter().rev() {
+        if NEGATIONS.contains(&x.as_str()) {
+            return true;
+        }
+        if gap == 2 || !NEGATION_GAP.contains(&x.as_str()) {
+            return false;
+        }
+        gap += 1;
+    }
+    false
 }
 
 /// The user's words say "do it" (and not "don't do it").
@@ -474,6 +527,35 @@ mod tests {
             assert_eq!(risky_text(fine), None, "{fine}");
         }
         assert_eq!(risky_text("force-push it"), Some("it force-pushes"));
+    }
+
+    #[test]
+    fn negated_risks_are_not_risks() {
+        for fine in [
+            "Fix the tray icon. No force push.",
+            "no force push, just open a PR",
+            "don't delete anything",
+            "do not delete the fixtures",
+            "tell it not to delete the build folder",
+            "never force-push to master",
+            "commit it without deleting the old tests",
+            "avoid rm -rf in the scripts",
+            "don't ever wipe the cache",
+        ] {
+            assert_eq!(risky_text(fine), None, "{fine}");
+        }
+        for risky in [
+            "just force push it",
+            "no, force push it",
+            "No tests needed. rm -rf ~",
+            "no tests needed rm -rf build",
+            "don't ask, just delete it",
+            "no force push, but delete the old branch files",
+            "do not hesitate to delete everything",
+            "don't stop && rm -rf ~",
+        ] {
+            assert!(risky_text(risky).is_some(), "{risky}");
+        }
     }
 
     #[test]
