@@ -81,6 +81,9 @@ pub const DEFAULT_BUDGET: u32 = 40;
 pub const SETTLE: Duration = Duration::from_millis(600);
 /// The most text one `type_text` types.
 pub const MAX_TEXT: usize = 4000;
+/// The longest text a risky `type_text` reads back whole (longer:
+/// typed in parts first, the Enter on a short last call).
+pub const READBACK_MAX: usize = 300;
 /// The panic stop's default hotkey.
 pub const DEFAULT_PANIC_HOTKEY: &str = "Ctrl+Alt+Esc";
 
@@ -302,6 +305,9 @@ pub struct FakeScreen {
     pub captures: Mutex<Vec<Rect>>,
     /// Called before each input (a test pressing the panic stop).
     pub on_input: Mutex<Option<InputHook>>,
+    /// Fail the input when this many have been sent (once: Windows
+    /// blocking one mid-run).
+    pub fail_at: Mutex<Option<usize>>,
 }
 
 impl FakeScreen {
@@ -393,6 +399,13 @@ impl ScreenBackend for FakeScreen {
         Ok(self.focus.lock().unwrap().clone())
     }
     fn input(&self, step: &Step) -> Result<(), String> {
+        {
+            let mut fail = self.fail_at.lock().unwrap();
+            if *fail == Some(self.sent.lock().unwrap().len()) {
+                *fail = None;
+                return Err("Windows blocked the input".into());
+            }
+        }
         if let Some(hook) = &*self.on_input.lock().unwrap() {
             hook(step);
         }
@@ -586,6 +599,9 @@ struct State {
     /// Why the run was stopped (the panic stop); cleared by a new
     /// request.
     stopped: Option<String>,
+    /// The text typed since the last click, drag, Enter or other key:
+    /// what an Enter pressed on its own would run.
+    typed: String,
 }
 
 /// Computer use's state: the last screenshot, the request's budget, the
@@ -599,6 +615,9 @@ pub struct Computer {
     pub budget: AtomicU32,
     /// Milliseconds he waits after an action before looking again.
     pub settle_ms: AtomicU64,
+    /// One input action at a time (parallel tool calls would interleave
+    /// their keys).
+    input_lock: Mutex<()>,
 }
 
 impl Computer {
@@ -609,6 +628,7 @@ impl Computer {
             stop: AtomicBool::new(false),
             budget: AtomicU32::new(DEFAULT_BUDGET),
             settle_ms: AtomicU64::new(SETTLE.as_millis() as u64),
+            input_lock: Mutex::new(()),
         }
     }
 
@@ -707,6 +727,33 @@ impl Computer {
             )),
             None => Ok(()),
         }
+    }
+}
+
+impl Computer {
+    /// Keep track of the text typed since the last click or key: what a
+    /// lone Enter would run ([`Computer::typed`]).
+    fn after_input(&self, name: &str, args: &Value) {
+        let mut s = self.lock();
+        match name {
+            TYPE_TEXT => {
+                let text = args.get("text").and_then(Value::as_str).unwrap_or_default();
+                if flag(args, "press_enter")
+                    || (flag(args, "enter_for_newlines") && keys::has_newline(text))
+                {
+                    s.typed.clear();
+                } else {
+                    s.typed.push_str(text);
+                }
+            }
+            MOVE_MOUSE | SCROLL => {}
+            _ => s.typed.clear(),
+        }
+    }
+
+    /// The text typed since the last click, drag, Enter or other key.
+    pub fn typed(&self) -> String {
+        self.lock().typed.clone()
     }
 }
 
@@ -860,11 +907,45 @@ fn flag(args: &Value, key: &str) -> bool {
     args.get(key).and_then(Value::as_bool).unwrap_or(false)
 }
 
-/// Whether `type_text(args)` presses Enter (at the end, or for its line
-/// breaks).
-fn types_enter(args: &Value) -> bool {
-    let text = crate::actions::arg(args, "text").unwrap_or_default();
-    flag(args, "press_enter") || (flag(args, "enter_for_newlines") && keys::has_newline(text))
+/// Whether `type_text(args)` presses Enter or starts new lines: Shift+Enter
+/// runs a line in a terminal and submits many web forms, so a line break
+/// weighs like an Enter.
+fn sends_lines(args: &Value) -> bool {
+    let text = args.get("text").and_then(Value::as_str).unwrap_or_default();
+    flag(args, "press_enter") || keys::has_newline(text)
+}
+
+/// How `type_text(args)`'s Enters and new lines read back: "and press
+/// Enter 3 times", "starting a new line twice (Shift+Enter)".
+fn enters_text(args: &Value) -> String {
+    let text = args.get("text").and_then(Value::as_str).unwrap_or_default();
+    let lines = keys::newline_count(text);
+    let press = usize::from(flag(args, "press_enter"));
+    let times = |n: usize| {
+        if n == 1 {
+            "once".to_string()
+        } else {
+            format!("{n} times")
+        }
+    };
+    if flag(args, "enter_for_newlines") {
+        match lines + press {
+            0 => String::new(),
+            n => format!(", pressing Enter {}", times(n)),
+        }
+    } else {
+        let mut out = String::new();
+        if lines > 0 {
+            out.push_str(&format!(
+                ", starting a new line {} (Shift+Enter)",
+                times(lines)
+            ));
+        }
+        if press > 0 {
+            out.push_str(", then pressing Enter once");
+        }
+        out
+    }
 }
 
 /// How risky input tool `name(args)` is, and why when risky.
@@ -883,8 +964,8 @@ pub fn classify(name: &str, args: &Value) -> (Tier, Option<String>) {
             }
             by_intent()
         }
-        TYPE_TEXT if types_enter(args) => {
-            let text = crate::actions::arg(args, "text").unwrap_or_default();
+        TYPE_TEXT if sends_lines(args) => {
+            let text = args.get("text").and_then(Value::as_str).unwrap_or_default();
             if let Some(why) = crate::gate::risky_text(text) {
                 return risky(&format!("it types and runs something that says so: {why}"));
             }
@@ -953,10 +1034,19 @@ pub fn prepare(computer: &Computer, name: &str, args: &Value) -> Result<(Value, 
             )
         }
         TYPE_TEXT => {
-            let text = crate::actions::arg(args, "text").unwrap_or_default();
+            let text = args.get("text").and_then(Value::as_str).unwrap_or_default();
+            // The whole text is read back, never a clipped part of it.
+            if text.chars().count() > READBACK_MAX {
+                return Err(format!(
+                    "That's over {READBACK_MAX} characters to read back. Type it first with \
+                     type_text in parts, without line breaks or press_enter, then make the step \
+                     that sends it a short last call (press_enter, or key enter) so the user \
+                     hears exactly what goes. Nothing was typed."
+                ));
+            }
             format!(
-                "Type {:?} and press Enter (looking at {on}): {intent}",
-                crate::hub::clip(text, 120)
+                "Type {text:?}{} (looking at {on}): {intent}",
+                enters_text(args)
             )
         }
         _ => format!("{name} on {on}: {intent}"),
@@ -1462,6 +1552,41 @@ pub fn typing_refused(f: &Focus) -> Option<String> {
     None
 }
 
+/// Why an Enter (a lone key, or a type_text's) mustn't go: with the text
+/// typed before it (`typed`), it would run something risky the read-back
+/// never showed.
+fn split_enter(typed: &str, name: &str, args: &Value) -> Option<String> {
+    if typed.is_empty() {
+        return None;
+    }
+    let (enter, text) = match name {
+        KEY => {
+            let combo = crate::actions::arg(args, "combo").and_then(|c| keys::parse(c).ok());
+            (combo.is_some_and(|c| c.is_enter()), "")
+        }
+        TYPE_TEXT => (
+            sends_lines(args),
+            args.get("text").and_then(Value::as_str).unwrap_or_default(),
+        ),
+        _ => (false, ""),
+    };
+    if !enter {
+        return None;
+    }
+    let why = crate::gate::risky_text(&format!("{typed}{text}"))?;
+    if name == TYPE_TEXT && crate::gate::risky_text(text).is_some() {
+        // Its own text says so: classified risky, read back already.
+        return None;
+    }
+    Some(format!(
+        "Refused: with what's typed before it ({:?}), that Enter would run something risky \
+         ({why}) that was never read back. Clear the box first (ctrl+a, then backspace), then \
+         type the whole thing in one type_text with press_enter, so the user hears it read back. \
+         Nothing was done.",
+        crate::hub::clip(typed, 200)
+    ))
+}
+
 /// The keys still allowed while a password field has the keyboard
 /// (moving out of it).
 fn harmless_in_password(c: &keys::Combo) -> bool {
@@ -1475,19 +1600,15 @@ pub fn send_steps(
     steps: &[Step],
     stop: &AtomicBool,
 ) -> Result<usize, (usize, String)> {
-    let mut keys_down: Vec<u16> = Vec::new();
-    let mut buttons_down: Vec<Button> = Vec::new();
-    let release = |keys_down: &[u16], buttons_down: &[Button]| {
-        for b in buttons_down.iter().rev() {
-            let _ = screen.input(&Step::Button(*b, false));
-        }
-        for k in keys_down.iter().rev() {
-            let _ = screen.input(&Step::Key(*k, false));
-        }
+    // Whatever ends the run (done, the stop, a failed input, a panic),
+    // what's still held is let go when `held` drops.
+    let mut held = Held {
+        screen,
+        keys: Vec::new(),
+        buttons: Vec::new(),
     };
     for (n, step) in steps.iter().enumerate() {
         if stop.load(Ordering::SeqCst) {
-            release(&keys_down, &buttons_down);
             return Err((n, "stopped".into()));
         }
         match *step {
@@ -1495,25 +1616,45 @@ pub fn send_steps(
                 let until = Instant::now() + Duration::from_millis(u64::from(ms));
                 while Instant::now() < until {
                     if stop.load(Ordering::SeqCst) {
-                        release(&keys_down, &buttons_down);
                         return Err((n, "stopped".into()));
                     }
                     std::thread::sleep(Duration::from_millis(5));
                 }
                 continue;
             }
-            Step::Key(k, true) => keys_down.push(k),
-            Step::Key(k, false) => keys_down.retain(|x| *x != k),
-            Step::Button(b, true) => buttons_down.push(b),
-            Step::Button(b, false) => buttons_down.retain(|x| *x != b),
+            // Held from before it's sent (a failed down is let go too).
+            Step::Key(k, true) => held.keys.push(k),
+            Step::Button(b, true) => held.buttons.push(b),
             _ => {}
         }
-        if let Err(e) = screen.input(step) {
-            release(&keys_down, &buttons_down);
-            return Err((n, e));
+        screen.input(step).map_err(|e| (n, e))?;
+        // Let go only once the up went (else the drop tries again).
+        match *step {
+            Step::Key(k, false) => held.keys.retain(|x| *x != k),
+            Step::Button(b, false) => held.buttons.retain(|x| *x != b),
+            _ => {}
         }
     }
     Ok(steps.len())
+}
+
+/// The keys and buttons a run holds down; released (newest first) on
+/// drop.
+struct Held<'a> {
+    screen: &'a dyn ScreenBackend,
+    keys: Vec<u16>,
+    buttons: Vec<Button>,
+}
+
+impl Drop for Held<'_> {
+    fn drop(&mut self) {
+        for b in self.buttons.drain(..).rev() {
+            let _ = self.screen.input(&Step::Button(b, false));
+        }
+        for k in self.keys.drain(..).rev() {
+            let _ = self.screen.input(&Step::Key(k, false));
+        }
+    }
 }
 
 /// A planned input action: its steps, its points (real pixels, for the
@@ -1633,8 +1774,31 @@ fn plan(shot: &Shot, name: &str, args: &Value) -> Result<Plan, String> {
                     "That's over {MAX_TEXT} characters: type it in parts. Nothing was typed."
                 ));
             }
-            if types_enter(args) {
-                need_intent(args, "typing with Enter")?;
+            // Tabs move the keyboard to another box (maybe a password
+            // field) mid-text: a Tab is its own key press, then a fresh
+            // type_text (and its own checks).
+            if text.contains('\t') {
+                return Err(
+                    "The text has a Tab in it: a Tab moves the keyboard to another box, maybe a \
+                     password field. Press it with key (\"tab\"), then type the rest with a new \
+                     type_text. Nothing was typed."
+                        .into(),
+                );
+            }
+            // Control characters (Ctrl+C, escape sequences, backspace...)
+            // aren't text.
+            if let Some(c) = text
+                .chars()
+                .find(|c| c.is_control() && !matches!(c, '\n' | '\r' | '\u{85}'))
+            {
+                return Err(format!(
+                    "The text has a control character in it (U+{:04X}): I only type plain text. \
+                     Use key for keys like Escape or Backspace. Nothing was typed.",
+                    u32::from(c)
+                ));
+            }
+            if sends_lines(args) {
+                need_intent(args, "typing with Enter or line breaks")?;
             }
             let newlines = if flag(args, "enter_for_newlines") {
                 keys::Newlines::Enter
@@ -1653,11 +1817,7 @@ fn plan(shot: &Shot, name: &str, args: &Value) -> Result<Plan, String> {
                 what: format!(
                     "type {} character(s){}",
                     text.chars().count(),
-                    if flag(args, "press_enter") {
-                        " and press Enter"
-                    } else {
-                        ""
-                    }
+                    enters_text(args)
                 ),
                 keyboard: true,
             }
@@ -1732,7 +1892,15 @@ pub async fn run(ctx: &Ctx<'_>, name: &str, args: &Value) -> Result<String, Stri
         let mut s = ctx.computer.lock();
         s.actions += 1;
     }
-    let sent = blocking(move || Ok(send_steps(&*screen, &steps, &computer.stop))).await?;
+    let sent = blocking(move || {
+        let _one = computer
+            .input_lock
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        Ok(send_steps(&*screen, &steps, &computer.stop))
+    })
+    .await?;
+    ctx.computer.after_input(name, args);
     if let Err((n, why)) = sent {
         let text = if why == "stopped" {
             format!(
@@ -1836,6 +2004,9 @@ async fn check(ctx: &Ctx<'_>, name: &str, args: &Value) -> Result<(Shot, Plan), 
     if plan.keyboard
         && let Some(why) = typing_refused(&focus)
     {
+        return Err(why);
+    }
+    if let Some(why) = split_enter(&computer.typed(), name, args) {
         return Err(why);
     }
     if let Area::Window { id, pid, title } = &shot.area {
@@ -2118,6 +2289,167 @@ mod tests {
         f.path = r"C:\Windows\System32\CredentialUIBroker.exe".into();
         f.title = "Windows Security".into();
         assert!(typing_refused(&f).unwrap().contains("Windows asking"));
+    }
+
+    #[test]
+    fn a_failed_input_mid_run_lets_go_of_everything_held() {
+        let fake = FakeScreen::new(vec![]);
+        // The third input (the T down) fails.
+        *fake.fail_at.lock().unwrap() = Some(2);
+        let steps = keys::parse("ctrl+shift+t").unwrap().steps();
+        let err = send_steps(&fake, &steps, &AtomicBool::new(false)).unwrap_err();
+        assert_eq!(err, (2, "Windows blocked the input".to_string()));
+        assert_eq!(
+            fake.take_sent(),
+            [
+                Step::Key(keys::VK_CONTROL, true),
+                Step::Key(keys::VK_SHIFT, true),
+                // Let go, the failed T too.
+                Step::Key(b'T' as u16, false),
+                Step::Key(keys::VK_SHIFT, false),
+                Step::Key(keys::VK_CONTROL, false),
+            ]
+        );
+        // A run that ends well holds nothing after.
+        let steps = keys::parse("alt+tab").unwrap().steps();
+        send_steps(&fake, &steps, &AtomicBool::new(false)).unwrap();
+        assert_eq!(fake.take_sent(), steps);
+    }
+
+    fn shot_of(w: u32, h: u32) -> Shot {
+        shot(Rect::new(0, 0, w as i32, h as i32), w, h)
+    }
+
+    #[test]
+    fn line_breaks_weigh_like_an_enter() {
+        let t = |args: Value| classify(TYPE_TEXT, &args).0;
+        // Shift+Enter runs a line in a terminal: a risky command with a
+        // line break is risky, whatever the flags.
+        assert_eq!(
+            t(json!({"text": "del /s /q C:\\x\n", "intent": "type the command"})),
+            Tier::Risky
+        );
+        assert_eq!(
+            t(json!({"text": "hi Dale\nsee you", "intent": "send the message"})),
+            Tier::Risky
+        );
+        assert_eq!(
+            t(json!({"text": "line one\nline two", "intent": "two lines in Notepad"})),
+            Tier::Everyday
+        );
+        assert_eq!(t(json!({"text": "rm -rf build"})), Tier::Everyday);
+        // And it needs an intent.
+        let s = shot_of(800, 600);
+        let e = plan(&s, TYPE_TEXT, &json!({"text": "a\nb"})).err().unwrap();
+        assert!(e.contains("intent is required"), "{e}");
+        assert!(
+            plan(
+                &s,
+                TYPE_TEXT,
+                &json!({"text": "a\nb", "intent": "two lines"})
+            )
+            .is_ok()
+        );
+    }
+
+    #[test]
+    fn control_characters_and_tabs_are_not_typed() {
+        let s = shot_of(800, 600);
+        for bad in [
+            "a\u{3}b",
+            "\u{1b}[2J",
+            "x\u{8}",
+            "\u{7f}",
+            "\u{9b}",
+            "\u{1a}",
+        ] {
+            let e = plan(&s, TYPE_TEXT, &json!({"text": bad})).err().unwrap();
+            assert!(e.contains("control character"), "{bad:?}: {e}");
+        }
+        let e = plan(&s, TYPE_TEXT, &json!({"text": "user\tsecret"}))
+            .err()
+            .unwrap();
+        assert!(e.contains("a Tab moves the keyboard"), "{e}");
+        // The Unicode line breaks are new lines (with an intent).
+        let p = plan(
+            &s,
+            TYPE_TEXT,
+            &json!({"text": "a\u{2028}b\u{85}c", "intent": "three lines"}),
+        )
+        .unwrap();
+        assert_eq!(
+            p.steps
+                .iter()
+                .filter(|x| **x == Step::Key(keys::VK_SHIFT, true))
+                .count(),
+            2
+        );
+    }
+
+    #[test]
+    fn the_read_back_has_all_the_text_and_every_enter() {
+        let c = Computer::new(Arc::new(FakeScreen::new(vec![])));
+        c.keep(shot_of(800, 600));
+        let (_, text) = prepare(
+            &c,
+            TYPE_TEXT,
+            &json!({"text": "a\nb\nc", "enter_for_newlines": true, "press_enter": true, "intent": "send three lines"}),
+        )
+        .unwrap();
+        assert!(
+            text.starts_with("Type \"a\\nb\\nc\", pressing Enter 3 times"),
+            "{text}"
+        );
+        let (_, text) = prepare(
+            &c,
+            TYPE_TEXT,
+            &json!({"text": "a\nb", "press_enter": true, "intent": "send it"}),
+        )
+        .unwrap();
+        assert!(
+            text.contains(", starting a new line once (Shift+Enter), then pressing Enter once"),
+            "{text}"
+        );
+        // Longer than a read-back: refused, never clipped.
+        let long = "x".repeat(READBACK_MAX + 1);
+        let e = prepare(
+            &c,
+            TYPE_TEXT,
+            &json!({"text": long, "press_enter": true, "intent": "send it"}),
+        )
+        .unwrap_err();
+        assert!(e.contains("short last call"), "{e}");
+    }
+
+    #[test]
+    fn an_enter_split_off_a_risky_command_is_refused() {
+        let typed = "del /s /q C:\\x";
+        let e = split_enter(typed, KEY, &json!({"combo": "enter", "intent": "new line"})).unwrap();
+        assert!(e.contains("type the whole thing in one type_text"), "{e}");
+        assert!(split_enter(typed, KEY, &json!({"combo": "shift+enter", "intent": "x"})).is_some());
+        assert!(split_enter(typed, KEY, &json!({"combo": "ctrl+a", "intent": "x"})).is_none());
+        // A type_text whose Enter completes it.
+        assert!(
+            split_enter(
+                "rm -r",
+                TYPE_TEXT,
+                &json!({"text": "f build", "press_enter": true})
+            )
+            .is_some()
+        );
+        // Harmless text before: fine.
+        assert!(split_enter("hello", KEY, &json!({"combo": "enter", "intent": "x"})).is_none());
+        // What's tracked: typing adds, a click or other key clears.
+        let c = Computer::new(Arc::new(FakeScreen::new(vec![])));
+        c.after_input(TYPE_TEXT, &json!({"text": "del /s"}));
+        c.after_input(SCROLL, &json!({}));
+        c.after_input(TYPE_TEXT, &json!({"text": " /q x"}));
+        assert_eq!(c.typed(), "del /s /q x");
+        c.after_input(KEY, &json!({"combo": "ctrl+a"}));
+        assert_eq!(c.typed(), "");
+        c.after_input(TYPE_TEXT, &json!({"text": "x"}));
+        c.after_input(CLICK, &json!({}));
+        assert_eq!(c.typed(), "");
     }
 
     #[test]

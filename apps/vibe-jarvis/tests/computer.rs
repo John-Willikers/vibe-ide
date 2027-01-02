@@ -162,13 +162,13 @@ async fn a_screenshot_is_an_image_and_a_click_lands_on_its_real_pixel() {
         &q(
             "type hi in notepad",
             "type_text",
-            json!({"text": "hi\nyo", "look": false}),
+            json!({"text": "hi\nyo", "intent": "two lines in Notepad", "look": false}),
         ),
     )
     .await;
     assert!(
         a.starts_with(
-            "type_text said: Done: type 5 character(s) on the window \"Untitled - Notepad\"."
+            "type_text said: Done: type 5 character(s), starting a new line once (Shift+Enter) on the window \"Untitled - Notepad\"."
         ),
         "{a}"
     );
@@ -197,6 +197,42 @@ async fn a_screenshot_is_an_image_and_a_click_lands_on_its_real_pixel() {
     .await;
     assert!(a.starts_with("key said: Done: press ctrl+s"), "{a}");
     fake.take_sent();
+
+    // A risky command typed, then a lone Enter: refused (it was never
+    // read back); type it whole with press_enter instead.
+    let a = ask_ok(
+        &jarvis,
+        &q(
+            "type it",
+            "type_text",
+            json!({"text": "del /s /q C:\\x", "look": false}),
+        ),
+    )
+    .await;
+    assert!(a.starts_with("type_text said: Done"), "{a}");
+    fake.take_sent();
+    let a = ask_ok(
+        &jarvis,
+        &q(
+            "press enter",
+            "key",
+            json!({"combo": "enter", "intent": "new line"}),
+        ),
+    )
+    .await;
+    assert!(
+        a.starts_with("key said (error): Refused: with what's typed before it"),
+        "{a}"
+    );
+    assert!(fake.take_sent().is_empty());
+    // A Tab in the text: refused (it could land in a password box).
+    let a = ask_ok(
+        &jarvis,
+        &q("log in", "type_text", json!({"text": "user\tsecret"})),
+    )
+    .await;
+    assert!(a.contains("a Tab moves the keyboard"), "{a}");
+    assert!(fake.take_sent().is_empty());
 
     // Something else covering that spot of the window: refused.
     *fake.at.lock().unwrap() = Some(Some((1, 1)));

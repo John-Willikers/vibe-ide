@@ -190,8 +190,10 @@ toasts.
   `drag(x1, y1, x2, y2, intent?)`, `scroll(x, y, dx, dy)` (notches; dy
   positive is down), `type_text(text, enter_for_newlines?, press_enter?,
   intent?)` (`SendInput` with `KEYEVENTF_UNICODE`; a line break is
-  Shift+Enter, a new line that sends nothing, unless
-  `enter_for_newlines`; tabs are Tab; at most 4000 characters) and
+  Shift+Enter, or Enter with `enter_for_newlines`; U+2028 / U+2029 /
+  U+0085 are line breaks too; a Tab or any other control character is
+  refused: a Tab is its own `key("tab")`, then a fresh `type_text` with
+  its own password check; at most 4000 characters) and
   `key(combo, times?, intent)` (modifiers ctrl / alt / shift / win and
   one key from a fixed set: letters, digits, F1-F24, enter, tab, escape,
   space, backspace, delete, insert, home, end, page up / down, arrows,
@@ -210,16 +212,26 @@ toasts.
     screenshot result is tagged untrusted;
   - irreversible steps are `Tier::Risky` with a read-back, through the
     gate like a merge: a click, drag or key whose `intent` (required on
-    click and key, and on type_text when it presses Enter) says it
+    click and key, and on type_text when it presses Enter or has a line
+    break: Shift+Enter runs a line in a terminal and submits many forms)
+    says it
     sends, submits, posts, publishes, uploads, buys, pays, orders,
     subscribes, deletes, removes, trashes, uninstalls, formats, resets,
     shuts down or signs out, confirms, approves, installs or merges, or
     closes without saving (`computer::intent_risk`, plus the gate's own
     delete / force-push words); Alt+F4, Ctrl+W / Ctrl+Q and Shift+Delete
-    whatever the intent; Enter after typing a command that deletes or
-    force-pushes. The read-back ("Click the left button at (900, 650) on
-    the whole screen (the real 1125, 813): send the message to Dale") is
-    pinned to that screenshot: if he looked again since, it's refused.
+    whatever the intent; an Enter or line break after typing a command
+    that deletes or force-pushes. An Enter can't be split off such a
+    command: the text typed since the last click, drag or other key is
+    kept, and a lone Enter (or a type_text whose Enter completes it)
+    is refused, telling him to clear the box and type the whole command
+    in one `type_text` with `press_enter` so it's read back. The read-back
+    ("Click the left button at (900, 650) on the whole screen (the real
+    1125, 813): send the message to Dale"; for typing the whole text,
+    never clipped, and the exact number of Enters and new lines; a risky
+    text over 300 characters is refused: typed in parts first, the
+    sending step a short last call) is pinned to that screenshot: if he
+    looked again since, it's refused.
     Navigation, typing into a box, scrolling, opening menus are
     everyday;
   - off limits: no typing (nor keys other than Tab / Shift+Tab / Escape)
@@ -241,7 +253,8 @@ toasts.
     push-to-talk), "stop" / "hold up" / "wait" (said or typed, in or out
     of a turn), a barge-in, "that's all" and the tray's Stop talking
     cancel the run at once: the input not yet sent is dropped, every key
-    and button held is let go, and every computer-use call refuses until
+    and button held is let go (a guard does it however the run ends: the
+    stop, a failed input, a panic; one input action runs at a time), and every computer-use call refuses until
     your next request ("Stopped: …"); he says "Stopped, boss. Hands off
     the mouse and keyboard." on the hotkey. A request gets 40 input
     actions (`computer.step_budget`) and twice that in screenshots;

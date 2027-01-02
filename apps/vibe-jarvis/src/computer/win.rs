@@ -91,16 +91,23 @@ fn os_error(what: &str) -> String {
     format!("{what}: {}", std::io::Error::last_os_error())
 }
 
-/// Run `f` with this thread per-monitor DPI aware (real pixels).
+/// Run `f` with this thread per-monitor DPI aware (real pixels); the
+/// thread's own awareness is put back however `f` ends.
 fn real_pixels<T>(f: impl FnOnce() -> T) -> T {
-    // SAFETY: sets and restores this thread's DPI awareness only.
-    let old = unsafe { SetThreadDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2) };
-    let out = f();
-    if !old.is_null() {
-        // SAFETY: as above.
-        unsafe { SetThreadDpiAwarenessContext(old) };
+    struct Restore(windows_sys::Win32::UI::HiDpi::DPI_AWARENESS_CONTEXT);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            if !self.0.is_null() {
+                // SAFETY: puts back this thread's own DPI awareness.
+                unsafe { SetThreadDpiAwarenessContext(self.0) };
+            }
+        }
     }
-    out
+    // SAFETY: sets this thread's DPI awareness only (restored on drop).
+    let _restore = Restore(unsafe {
+        SetThreadDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2)
+    });
+    f()
 }
 
 unsafe extern "system" fn monitor_cb(
@@ -151,6 +158,10 @@ unsafe fn with_dib(w: i32, h: i32, draw: impl FnOnce(HDC, HDC) -> bool) -> Resul
             return Err(os_error("GetDC"));
         }
         let mem = CreateCompatibleDC(screen);
+        if mem.is_null() {
+            ReleaseDC(std::ptr::null_mut(), screen);
+            return Err(os_error("CreateCompatibleDC"));
+        }
         let bmi = BITMAPINFO {
             bmiHeader: BITMAPINFOHEADER {
                 biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32,

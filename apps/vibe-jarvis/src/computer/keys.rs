@@ -259,7 +259,7 @@ pub fn text_steps(text: &str, newlines: Newlines) -> Vec<Step> {
                 }
                 out.extend(newline(newlines));
             }
-            '\n' => out.extend(newline(newlines)),
+            '\n' | '\u{85}' | '\u{2028}' | '\u{2029}' => out.extend(newline(newlines)),
             '\t' => {
                 out.push(Step::Key(VK_TAB, true));
                 out.push(Step::Key(VK_TAB, false));
@@ -291,9 +291,18 @@ fn newline(how: Newlines) -> Vec<Step> {
     }
 }
 
-/// The text has a line break (typed as Enter when asked).
+/// The line breaks [`text_steps`] types as new lines.
+const BREAKS: [char; 5] = ['\n', '\r', '\u{85}', '\u{2028}', '\u{2029}'];
+
+/// The text has a line break (a new line: Shift+Enter, or Enter when
+/// asked).
 pub fn has_newline(text: &str) -> bool {
-    text.contains(['\n', '\r'])
+    text.contains(BREAKS)
+}
+
+/// How many new lines typing `text` starts (`\r\n` is one).
+pub fn newline_count(text: &str) -> usize {
+    text.replace("\r\n", "\n").matches(BREAKS).count()
 }
 
 #[cfg(test)]
@@ -403,5 +412,17 @@ mod tests {
             2
         );
         assert!(has_newline("a\nb") && !has_newline("ab"));
+        // The other line breaks are new lines too.
+        assert!(has_newline("a\u{2028}b") && has_newline("a\u{85}b"));
+        assert_eq!(newline_count("a\r\nb\nc\u{2029}d"), 3);
+        assert_eq!(
+            text_steps("a\u{2028}b", Newlines::Enter),
+            [
+                Step::Char('a' as u16),
+                Step::Key(VK_RETURN, true),
+                Step::Key(VK_RETURN, false),
+                Step::Char('b' as u16),
+            ]
+        );
     }
 }
