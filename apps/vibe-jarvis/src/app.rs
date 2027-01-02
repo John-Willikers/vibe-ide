@@ -111,6 +111,8 @@ pub struct Jarvis {
     pub ears: Option<Arc<crate::ears::Ears>>,
     /// What he'll speak up about, and when.
     pub announcer: Arc<crate::announce::Announcer>,
+    /// Is the user there (the hosts' notifications hubs)?
+    pub presence: crate::presence::Presence,
     /// "Check for Claude again".
     recheck: tokio::sync::Notify,
 }
@@ -196,6 +198,7 @@ impl Jarvis {
             jobs,
             ears: cfg_ears,
             announcer,
+            presence: crate::presence::Presence::new(),
             recheck: tokio::sync::Notify::new(),
         });
         jarvis.publish_voice();
@@ -216,6 +219,7 @@ impl Jarvis {
         tokio::spawn(Arc::clone(&jarvis).watch_claude());
         tokio::spawn(Arc::clone(&jarvis).run_ears());
         tokio::spawn(Arc::clone(&jarvis).run_announcer(host_events));
+        tokio::spawn(Arc::clone(&jarvis).run_presence());
         log::info!("listening on {}", jarvis.cfg.endpoint.display());
         Ok(jarvis)
     }

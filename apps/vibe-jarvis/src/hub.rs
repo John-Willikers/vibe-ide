@@ -30,6 +30,10 @@ pub struct Hub {
     speaker: Arc<dyn Speaker>,
     /// Where [`speak_up`](Hub::speak_up) items go (the announcer).
     speak_up: Mutex<Option<SpeakUp>>,
+    /// When the user last talked or typed to him.
+    last_user: Mutex<Option<std::time::Instant>>,
+    /// Woken when the user talks or types to him.
+    user_active: tokio::sync::Notify,
 }
 
 /// Takes what Jarvis wants to bring up on his own ([`Hub::speak_up`]).
@@ -54,6 +58,8 @@ impl Hub {
             ui,
             speaker,
             speak_up: Mutex::new(None),
+            last_user: Mutex::new(None),
+            user_active: tokio::sync::Notify::new(),
         });
         hub.ui.health(Health::Ok, health_tip(Health::Ok));
         hub
@@ -104,8 +110,29 @@ impl Hub {
         let _ = self.tx.send(Event::Said(entry));
     }
 
+    /// The user is at it: talked or typed to him, pressed the hotkey.
+    pub fn touch(&self) {
+        *self.last_user.lock().unwrap_or_else(|e| e.into_inner()) = Some(std::time::Instant::now());
+        self.user_active.notify_one();
+    }
+
+    /// How long since the user last talked or typed to him (`None`: not
+    /// yet).
+    pub fn since_user(&self) -> Option<std::time::Duration> {
+        self.last_user
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .map(|t| t.elapsed())
+    }
+
+    /// Wait until the user talks or types to him.
+    pub async fn user_active(&self) {
+        self.user_active.notified().await;
+    }
+
     /// The user typed (or, from #208, said) `text`.
     pub fn user_said(&self, text: &str) {
+        self.touch();
         log::info!("user: {text}");
         self.push_conv(Who::User, text, "");
         self.debug(DebugKind::Heard, &format!("typed: {text}"), "");
@@ -113,6 +140,7 @@ impl Hub {
 
     /// The user said `text` out loud (the ears heard it).
     pub fn user_spoke(&self, text: &str) {
+        self.touch();
         log::info!("user (spoken): {text}");
         self.push_conv(Who::User, text, "");
         self.debug(DebugKind::Heard, &format!("said: {text}"), "");

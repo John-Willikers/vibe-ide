@@ -160,6 +160,51 @@ async fn not_right_now_holds_three_more_stack_and_what_you_got_resumes_in_order(
     .await;
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn away_he_keeps_quiet_and_talking_to_him_counts_as_being_there() {
+    setup_env();
+    let tmp = tempfile::tempdir().unwrap();
+    let (state, _) = daemon_dirs(&tmp.path().join("srv"));
+    let _daemon = Daemon::start(&state).await;
+    let mut cfg = app_config(tmp.path(), vec![local_host("box", "server-1", &state)]);
+    cfg.announce.heartbeat = std::time::Duration::from_millis(200);
+    let ui = Arc::new(RecordingUi::default());
+    let j = Jarvis::start(cfg, ui).await.unwrap();
+    // Nobody at any computer (no GUI, nobody talked to him): the hub
+    // says away, and he believes it.
+    wait_for("the hub's answer", || {
+        j.presence.away(std::time::Instant::now())
+    })
+    .await;
+    j.on_host_event(
+        "box",
+        &event(HostEventKind::SessionInput, "s1", "Fix the parser", ""),
+    );
+    j.on_host_event(
+        "box",
+        &event(HostEventKind::SessionDone, "s2", "Dale's sprites", ""),
+    );
+    wait_for("shown as waiting", || {
+        let s = j.hub.status();
+        s.held.len() == 2 && s.hold.quiet.starts_with("you're away")
+    })
+    .await;
+    tokio::time::sleep(std::time::Duration::from_millis(600)).await;
+    assert!(notices(&j).is_empty(), "{:?}", notices(&j));
+    // The user talks to him: his heartbeat says so at once, the hub
+    // says present, and what waited comes in one go.
+    j.hub.touch();
+    wait_for("the summary", || !notices(&j).is_empty()).await;
+    assert!(!j.presence.away(std::time::Instant::now()));
+    assert_eq!(
+        notices(&j),
+        [
+            "While you were away, boss: 2 things. Fix the parser is waiting on you; Dale's \
+          sprites is done."
+        ]
+    );
+}
+
 #[tokio::test]
 async fn the_panel_can_resume_or_drop_what_is_held() {
     let tmp = tempfile::tempdir().unwrap();

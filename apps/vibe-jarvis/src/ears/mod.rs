@@ -657,6 +657,7 @@ impl Jarvis {
             self.hub.stop_speaking();
         }
         self.hub.debug(DebugKind::Ears, "push-to-talk", "");
+        self.hub.touch();
         ears.control.listen_now.store(true, Ordering::SeqCst);
     }
 

@@ -303,6 +303,18 @@ pub struct Env {
     /// People are talking (the ears heard a voice just now): wait for a
     /// gap.
     pub voices: bool,
+    /// The user is away (the notifications hubs say so): the phone gets
+    /// it; he keeps quiet.
+    pub away: bool,
+    /// He was told to go quiet (the wake word is muted).
+    pub muted: bool,
+}
+
+/// Why he kept quiet ([`Action::Summary`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Quiet {
+    Away,
+    Muted,
 }
 
 /// What to do now ([`Desk::step`]).
@@ -314,6 +326,9 @@ pub enum Action {
     Say(Item),
     /// Chime softly: something's waiting and the talk drags on.
     Chime,
+    /// Back from away or quiet with several things waiting: all of them
+    /// in one go (taken from the queue).
+    Summary(Quiet, Vec<Item>),
 }
 
 /// How long the [`Desk`] waits, in milliseconds.
@@ -361,6 +376,8 @@ pub struct Desk {
     /// The user asked for it ("what you got?"): out with all of it, gap
     /// or not.
     asked: bool,
+    /// Kept quiet (away, muted) since the last step, and why.
+    quiet: Option<Quiet>,
 }
 
 impl Desk {
@@ -454,11 +471,26 @@ impl Desk {
     /// himself, and not over people talking: he waits for a gap, and
     /// chimes once when it drags on past [`Timing::patience_ms`]. Held,
     /// he says nothing, and chimes once after [`Timing::remind_ms`].
+    ///
+    /// Away or muted, he says nothing at all (items still queue); back,
+    /// with more than one waiting, he sums them up in one go.
     pub fn step(&mut self, now: u64, env: Env) -> Action {
+        if env.away || env.muted {
+            // Away beats muted (the phone has it).
+            let why = if env.away { Quiet::Away } else { Quiet::Muted };
+            self.quiet = Some(why);
+            self.waiting_since = None;
+            self.chimed = false;
+            return Action::Idle;
+        }
+        if env.busy {
+            return Action::Idle;
+        }
         if let Some(since) = self.held_since {
+            // Held: what came in while away stays held, no summary.
+            self.quiet = None;
             if !self.reminded
                 && !self.queue.is_empty()
-                && !env.busy
                 && now.saturating_sub(since) >= self.timing.remind_ms
             {
                 self.reminded = true;
@@ -470,9 +502,7 @@ impl Desk {
             self.waiting_since = None;
             self.chimed = false;
             self.asked = false;
-            return Action::Idle;
-        }
-        if env.busy {
+            self.quiet = None;
             return Action::Idle;
         }
         if env.voices && !self.asked {
@@ -482,6 +512,15 @@ impl Desk {
                 return Action::Chime;
             }
             return Action::Idle;
+        }
+        if let Some(why) = self.quiet.take()
+            && self.queue.len() > 1
+        {
+            self.asked = false;
+            self.last = None;
+            self.waiting_since = None;
+            self.chimed = false;
+            return Action::Summary(why, self.queue.take_all());
         }
         let Some(item) = self.queue.pop() else {
             return Action::Idle;
@@ -501,6 +540,8 @@ pub struct AnnounceConfig {
     /// A voice heard this recently means people are talking.
     pub gap: std::time::Duration,
     pub timing: Timing,
+    /// How often presence is reported to the hosts.
+    pub heartbeat: std::time::Duration,
 }
 
 impl Default for AnnounceConfig {
@@ -509,6 +550,7 @@ impl Default for AnnounceConfig {
             poll: std::time::Duration::from_millis(300),
             gap: std::time::Duration::from_millis(1500),
             timing: Timing::default(),
+            heartbeat: crate::presence::HEARTBEAT,
         }
     }
 }
@@ -543,6 +585,37 @@ impl Announcer {
     pub fn poke(&self) {
         self.wake.notify_one();
     }
+}
+
+/// `item` in a few words, for a summary ("Fix the parser is done").
+pub fn short(item: &Item) -> String {
+    let name = item.name.trim().trim_end_matches('.');
+    match item.kind {
+        Kind::Prompt => format!("{name} is waiting on you"),
+        Kind::Done => format!("{name} is done"),
+        Kind::CiFailed => format!("CI's red on {name}"),
+        Kind::JobFailed => format!("the job on \"{name}\" fell over"),
+        Kind::AgentDone => format!("a background agent is back ({name})"),
+    }
+}
+
+/// Most items named in a summary; the rest are counted.
+pub const SUMMARY_NAMED: usize = 5;
+
+/// What he says coming back from `why` with `items` waiting.
+pub fn summary(why: Quiet, items: &[Item]) -> String {
+    let when = match why {
+        Quiet::Away => "While you were away",
+        Quiet::Muted => "While I was quiet",
+    };
+    let mut parts: Vec<String> = items.iter().take(SUMMARY_NAMED).map(short).collect();
+    if items.len() > SUMMARY_NAMED {
+        parts.push(format!("and {} more", items.len() - SUMMARY_NAMED));
+    }
+    let mut line = format!("{when}, boss: {} things. ", items.len());
+    line.push_str(&crate::ears::phrases::capitalize(&parts.join("; ")));
+    line.push('.');
+    line
 }
 
 /// The first line of a gist card's intent, as a name ("Dale's tavern
@@ -696,18 +769,79 @@ impl crate::app::Jarvis {
             .ears
             .as_ref()
             .is_some_and(|e| e.voice_active(self.announcer.cfg.gap));
-        Env { busy, voices }
+        let muted =
+            self.ears.is_some() && status.ears.muted_until_ms > vibe_client::jarvis::now_ms();
+        let away = self.presence.away(std::time::Instant::now());
+        Env {
+            busy,
+            voices,
+            away,
+            muted,
+        }
+    }
+
+    /// Report presence to every connected host every
+    /// [`crate::presence::HEARTBEAT`] (and at once when the user talks or
+    /// types to him), and keep their answers: away, he keeps quiet.
+    pub async fn run_presence(self: std::sync::Arc<Self>) {
+        let mut was_away = false;
+        loop {
+            let report = self.presence.report(self.hub.since_user());
+            for slot in self.pool.hosts() {
+                if slot.client().is_none() {
+                    self.presence.forget(&slot.spec.key);
+                    continue;
+                }
+                let msg = vibe_proto::ClientMsg::ReportPresence(Box::new(report.clone()));
+                // Anything else (an older daemon, a blip): the next
+                // heartbeat tries again.
+                if let Ok(vibe_proto::ServerMsg::Presence(p)) = slot.request(msg).await {
+                    self.presence
+                        .record(&slot.spec.key, p, std::time::Instant::now());
+                }
+            }
+            let away = self.presence.away(std::time::Instant::now());
+            if away != was_away {
+                was_away = away;
+                self.hub.debug(
+                    vibe_client::jarvis::DebugKind::Event,
+                    if away {
+                        "the user is away: keeping quiet, the phone gets it"
+                    } else {
+                        "the user is back"
+                    },
+                    "",
+                );
+                self.announcer.poke();
+            }
+            tokio::select! {
+                _ = tokio::time::sleep(self.announcer.cfg.heartbeat) => {}
+                _ = self.hub.user_active() => {}
+            }
+        }
     }
 
     /// Step the desk and do what it says.
     fn announce_now(&self) {
-        self.step_desk();
-        self.publish_held("");
+        let env = self.moment();
+        self.step_desk(env);
+        let quiet = if env.away {
+            "you're away (your phone gets the pushes)".to_string()
+        } else if env.muted {
+            let until = self.hub.status().ears.muted_until_ms;
+            format!("I'm muted till {}", crate::context::clock(until))
+        } else {
+            String::new()
+        };
+        self.publish_held(&quiet);
     }
 
-    fn step_desk(&self) {
+    fn step_desk(&self, mut env: Env) {
+        let mut first = true;
         loop {
-            let env = self.moment();
+            if !std::mem::take(&mut first) {
+                env = self.moment();
+            }
             let (action, held) = {
                 let mut d = self.announcer.desk();
                 let a = d.step(vibe_client::jarvis::now_ms(), env);
@@ -726,6 +860,27 @@ impl crate::app::Jarvis {
                         "",
                     );
                     self.hub.chime();
+                    return;
+                }
+                Action::Summary(why, items) => {
+                    let items: Vec<Item> = items
+                        .into_iter()
+                        .filter(|i| self.still_worth_it(i))
+                        .collect();
+                    match items.len() {
+                        0 => continue,
+                        // Only one still matters: said as usual.
+                        1 => self.say_item(&items[0]),
+                        _ => {
+                            self.hub.debug(
+                                vibe_client::jarvis::DebugKind::Event,
+                                &format!("summed up {} item(s)", items.len()),
+                                "",
+                            );
+                            self.hub.notice(&summary(why, &items));
+                            self.follow_up();
+                        }
+                    }
                     return;
                 }
                 Action::Say(item) => {
@@ -893,10 +1048,20 @@ mod tests {
     const QUIET: Env = Env {
         busy: false,
         voices: false,
+        away: false,
+        muted: false,
     };
     const TALK: Env = Env {
-        busy: false,
         voices: true,
+        ..QUIET
+    };
+    const AWAY: Env = Env {
+        away: true,
+        ..QUIET
+    };
+    const MUTED: Env = Env {
+        muted: true,
+        ..QUIET
     };
 
     fn said(a: Action) -> String {
@@ -917,7 +1082,7 @@ mod tests {
         // Never over himself.
         let busy = Env {
             busy: true,
-            voices: false,
+            ..QUIET
         };
         assert_eq!(d.step(0, busy), Action::Idle);
         // People talking: he waits...
@@ -988,6 +1153,62 @@ mod tests {
         assert_eq!(e.resume(), 0);
         assert_eq!(d.resume(), 1);
         assert_eq!(said(d.step(12 * 60_000, QUIET)), "s2");
+    }
+
+    #[test]
+    fn away_he_says_nothing_and_sums_it_up_when_back() {
+        let mut d = Desk::default();
+        d.push(item(Kind::Done, "s1", 0));
+        d.push(item(Kind::Prompt, "s2", 1));
+        // Away: nothing, not even a chime, however long.
+        for t in [0, 60_000, REMIND_AFTER_MS * 2] {
+            assert_eq!(d.step(t, AWAY), Action::Idle);
+        }
+        d.push(item(Kind::CiFailed, "ci", 2));
+        // Back: one summary of all of it, most urgent first.
+        let Action::Summary(why, items) = d.step(REMIND_AFTER_MS * 3, QUIET) else {
+            panic!("expected a summary");
+        };
+        assert_eq!(why, Quiet::Away);
+        let subjects: Vec<&str> = items.iter().map(|i| i.subject.as_str()).collect();
+        assert_eq!(subjects, ["s2", "s1", "ci"]);
+        assert_eq!(
+            summary(why, &items),
+            "While you were away, boss: 3 things. S2 is waiting on you; s1 is done; CI's red \
+             on ci."
+        );
+        assert!(d.queue.is_empty());
+        // Away with one waiting: said as usual when back.
+        d.push(item(Kind::Done, "s3", 0));
+        assert_eq!(d.step(0, AWAY), Action::Idle);
+        assert_eq!(said(d.step(1, QUIET)), "s3");
+    }
+
+    #[test]
+    fn muted_they_queue_silently_and_come_as_a_summary() {
+        let mut d = Desk::default();
+        for i in 0..7 {
+            d.push(item(Kind::Done, &format!("s{i}"), i));
+            assert_eq!(d.step(i, MUTED), Action::Idle);
+        }
+        let Action::Summary(why, items) = d.step(10, QUIET) else {
+            panic!("expected a summary");
+        };
+        assert_eq!(why, Quiet::Muted);
+        let text = summary(why, &items);
+        assert!(
+            text.starts_with("While I was quiet, boss: 7 things. S0 is done;"),
+            "{text}"
+        );
+        assert!(text.ends_with("; and 2 more."), "{text}");
+        // Held and muted: still held when unmuted (no summary).
+        d.push(item(Kind::Done, "a", 0));
+        d.push(item(Kind::Done, "b", 0));
+        d.hold(20);
+        assert_eq!(d.step(30, MUTED), Action::Idle);
+        assert_eq!(d.step(40, QUIET), Action::Idle);
+        assert_eq!(d.resume(), 2);
+        assert_eq!(said(d.step(50, QUIET)), "a");
     }
 
     #[test]
