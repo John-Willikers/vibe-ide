@@ -400,6 +400,9 @@ pub struct HtmlView {
     layer: Option<&'static str>,
     #[cfg(feature = "webview")]
     web: Option<native::Native>,
+    /// Builds the webview ([`native::start`]) until it is there.
+    #[cfg(feature = "webview")]
+    starting: Option<gpui::Task<()>>,
     /// Why there is no webview, when there isn't.
     unavailable: Option<SharedString>,
     /// "Open in browser" failed.
@@ -412,16 +415,12 @@ pub struct HtmlView {
 impl HtmlView {
     /// A viewer showing `html` (a whole document, a fragment or plain text;
     /// see [`sandboxed`]).
+    /// The webview itself comes a moment later ([`native::start`]), so this
+    /// is fine anywhere: in a click handler, even while rendering.
     pub fn new(html: &str, window: &mut Window, cx: &mut Context<Self>) -> Self {
         let page = sandboxed(html);
         #[cfg(feature = "webview")]
-        let (web, unavailable) = match native::Native::build(&page, window, cx) {
-            Ok(n) => (Some(n), None),
-            Err(e) => {
-                log::warn!("html view: no webview: {e:#}");
-                (None, Some(SharedString::from(format!("{e:#}"))))
-            }
-        };
+        let unavailable = None;
         #[cfg(not(feature = "webview"))]
         let unavailable = {
             let _ = (window, cx);
@@ -434,7 +433,9 @@ impl HtmlView {
             covered: false,
             layer: None,
             #[cfg(feature = "webview")]
-            web,
+            web: None,
+            #[cfg(feature = "webview")]
+            starting: Some(native::start(window, cx)),
             unavailable,
             open_error: None,
             recheck: None,
@@ -528,6 +529,10 @@ impl Render for HtmlView {
             web.set_shown(covered_by, cx);
             return base.child(web.element()).into_any_element();
         }
+        #[cfg(feature = "webview")]
+        if self.starting.is_some() {
+            return base.into_any_element();
+        }
         let _ = covered_by;
         let reason = self.unavailable.clone().unwrap_or_default();
         let error = self.open_error.clone();
@@ -593,12 +598,132 @@ mod native {
         _links: gpui::Task<()>,
     }
 
+    /// Build an [`HtmlView`]'s webview, in a task of its own: never in the update
+    /// (click handler, render) that made the [`HtmlView`].
+    ///
+    /// WebView2 starts by pumping window messages until it is ready, and
+    /// that pump runs gpui's queued foreground tasks too. Any of them that
+    /// updates the app while the caller has it borrowed panics, taking the
+    /// whole app down (the Markdown "Page" button did, on Windows). So on
+    /// Windows the webview is built between two updates, with the app not
+    /// borrowed; elsewhere (no pump) in one.
+    pub(super) fn start(window: &mut Window, cx: &mut Context<HtmlView>) -> gpui::Task<()> {
+        cx.spawn_in(window, async move |this, cx| {
+            let made = this.update_in(cx, |v, window, cx| {
+                let (builder, parts) = Native::builder(&v.page, cx);
+                (v.page.clone(), parts, Build::new(builder, window))
+            });
+            let Ok((page, parts, build)) = made else {
+                return;
+            };
+            let build = build.outside_update();
+            let _ = this.update_in(cx, |v, window, cx| {
+                v.starting = None;
+                match build.finish(window, cx) {
+                    Ok(web) => {
+                        log::info!("html view: webview built ({} byte page)", page.len());
+                        let native = Native::new(web, parts, cx);
+                        // A set_html while it was starting.
+                        if v.page != page {
+                            native.load(&v.page, cx);
+                        }
+                        v.web = Some(native);
+                    }
+                    Err(e) => {
+                        log::warn!("html view: no webview: {e:#}");
+                        v.unavailable = Some(format!("{e:#}").into());
+                    }
+                }
+                cx.notify();
+            });
+        })
+    }
+
+    /// A webview on its way ([`start`]): [`Build::new`] and
+    /// [`Build::finish`] run in updates, [`Build::outside_update`] between
+    /// them, with the app not borrowed.
+    #[cfg(not(windows))]
+    struct Build<'a>(wry::WebViewBuilder<'a>);
+
+    #[cfg(not(windows))]
+    impl<'a> Build<'a> {
+        fn new(builder: wry::WebViewBuilder<'a>, _: &Window) -> Self {
+            Self(builder)
+        }
+
+        /// WebKit doesn't pump messages while it starts: nothing to do.
+        fn outside_update(self) -> Self {
+            self
+        }
+
+        fn finish(self, window: &mut Window, cx: &mut App) -> anyhow::Result<WebView> {
+            Ok(WebView::build(self.0, window, cx)?)
+        }
+    }
+
+    #[cfg(windows)]
+    enum Build<'a> {
+        Start(wry::WebViewBuilder<'a>, anyhow::Result<Parent>),
+        Built(anyhow::Result<wry::WebView>),
+    }
+
+    #[cfg(windows)]
+    impl<'a> Build<'a> {
+        fn new(builder: wry::WebViewBuilder<'a>, window: &Window) -> Self {
+            // The trait's, not gpui's own `Window::window_handle`.
+            let parent = wry::raw_window_handle::HasWindowHandle::window_handle(window)
+                .map(|h| Parent(h.as_raw()))
+                .map_err(anyhow::Error::from);
+            Self::Start(builder, parent)
+        }
+
+        /// WebView2 pumps window messages until it is ready, running
+        /// gpui's tasks: here they can update the app.
+        fn outside_update(self) -> Self {
+            match self {
+                Self::Start(builder, parent) => {
+                    Self::Built(parent.and_then(|p| Ok(builder.build_as_child(&p)?)))
+                }
+                built => built,
+            }
+        }
+
+        fn finish(self, window: &mut Window, cx: &mut App) -> anyhow::Result<WebView> {
+            match self {
+                Self::Built(web) => Ok(WebView::new(web?, window, cx)),
+                // Not built outside an update: the pumping way, as before.
+                Self::Start(builder, _) => Ok(WebView::build(builder, window, cx)?),
+            }
+        }
+    }
+
+    /// A gpui window's raw handle, for [`wry::WebViewBuilder::build_as_child`]
+    /// outside an update (where the [`Window`] can't be borrowed).
+    #[cfg(windows)]
+    struct Parent(wry::raw_window_handle::RawWindowHandle);
+
+    #[cfg(windows)]
+    impl wry::raw_window_handle::HasWindowHandle for Parent {
+        fn window_handle(
+            &self,
+        ) -> Result<wry::raw_window_handle::WindowHandle<'_>, wry::raw_window_handle::HandleError>
+        {
+            // SAFETY: the HWND of the window the view is in, used right
+            // away on the UI thread; build_as_child fails if it has closed.
+            Ok(unsafe { wry::raw_window_handle::WindowHandle::borrow_raw(self.0) })
+        }
+    }
+
+    /// What [`Native::new`] needs from [`Native::builder`].
+    pub(super) struct Parts {
+        gate: Rc<NavGate>,
+        links: async_channel::Receiver<String>,
+    }
+
     impl Native {
-        pub(super) fn build(
-            page: &str,
-            window: &mut Window,
-            cx: &mut Context<HtmlView>,
-        ) -> anyhow::Result<Self> {
+        /// The wry builder for `page`: sandboxed navigation, the app's
+        /// background.
+        fn builder<'a>(page: &str, cx: &App) -> (wry::WebViewBuilder<'a>, Parts) {
             // Links leave the page through this channel: the wry handlers
             // have no gpui context.
             let (tx, rx) = async_channel::unbounded::<String>();
@@ -633,23 +758,26 @@ mod native {
                     }
                     wry::NewWindowResponse::Deny
                 });
-            let web = WebView::build(builder, window, cx)?;
-            log::info!("html view: webview built ({} byte page)", page.len());
+            (builder, Parts { gate, links: rx })
+        }
+
+        fn new(web: WebView, parts: Parts, cx: &mut Context<HtmlView>) -> Self {
             let handle = Rc::new(web.handle());
             let web = cx.new(|_| web);
+            let rx = parts.links;
             let links = cx.spawn(async move |_, cx| {
                 while let Ok(url) = rx.recv().await {
                     log::info!("html view: opening {url} in the browser");
                     cx.update(|cx| cx.open_url(&url));
                 }
             });
-            Ok(Self {
+            Self {
                 web,
                 handle,
                 frame: Rc::new(Cell::new(0)),
-                gate,
+                gate: parts.gate,
                 _links: links,
-            })
+            }
         }
 
         pub(super) fn load(&self, page: &str, cx: &mut App) {
