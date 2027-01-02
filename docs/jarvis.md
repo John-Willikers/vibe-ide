@@ -90,11 +90,15 @@ the GUI's Jarvis panel; when it can't talk, answers are toasts.
   unknown words split into known pieces. Before that the text is cleaned
   for the ear (`src/voice/text.rs`: no markdown, code, links, paths or
   ids; `#212` as "issue two hundred twelve"; numbers, times, versions,
-  "vs", "e.g." in words) and cut into sentences, made one at a time while
-  the one before plays (the first sound of a long brief comes in about a
-  third of a second; 150 ms more after a sentence, 550 ms after a
-  paragraph). About four times faster than real time on a desktop CPU
-  (four threads). When nothing can speak (the model missing, no audio
+  fractions like 24/7, "vs", "e.g." in words; words over 40 characters
+  skipped) and cut into sentences, made one at a time while the one
+  before plays (the first sound of a long brief comes in about a third of
+  a second; about 0.2 s between sentences, 0.4 s between paragraphs).
+  The default speed is 1.2× (settings saved under the old 1.0 default
+  move to it; a speed picked in the Voice tab is kept). About four times
+  faster than real time on a desktop CPU (four threads). The loaded model
+  takes about 740 MB of RAM (resident) while Jarvis runs. When nothing
+  can speak (the model missing, no audio
   device), answers go to toasts and the panel, he says so once, and the
   tray tooltip and menu show why.
 - ElevenLabs (#213), optional: `src/voice/elevenlabs.rs` on
@@ -173,7 +177,8 @@ the GUI's Jarvis panel; when it can't talk, answers are toasts.
   with Go ahead and Drop all.
 - Report styles: each question carries a `<style>` tag picked from what
   you said (`src/style.rs`): the brief (the default: decisions, what needs
-  you, costs, risks, what's next; no plumbing; 30-60 s out loud), the short
+  you, then only what matters of costs, risks, what's next; no plumbing;
+  15-30 s out loud), the short
   and skinny ("short and skinny", "gimme the short version", "tl;dr": two
   sentences), tell me more ("tell me more about X", "break it down": a
   drill into X from the last answer). The brain puts what is said between
@@ -336,13 +341,14 @@ Jarvis" on the last page, or start "Vibe Jarvis" from the Start menu).
     is gone afterwards.
 11. With headphones as the default output: ask "what's going on?". He
     answers out loud in Kokoro's voice (Michael, an American man) in
-    about 30-60 s, starting within a second, no toast; the panel has the
+    about 15-30 s at 1.2×, starting within a second, no toast; the panel has the
     full text (with the names and numbers he didn't say).
     - The new voice sounds natural through headphones: no robotic
       monotone, no words dropped (names like "Godot", numbers, "wants"),
       no markdown, paths or ids read out, a short pause between sentences
       and a longer one between paragraphs, no gap or click between
-      sentences. Try `af_heart` and `am_fenrir` too.
+      sentences, and quick enough (1.2×) without rushing. Try `af_heart`
+      and `am_fenrir` too.
 12. "Give me the short and skinny": two sentences. "Tell me more about
     the server": a drill into that part of the last answer.
 13. During a long brief, right-click the tray icon: "Stop talking" stops
