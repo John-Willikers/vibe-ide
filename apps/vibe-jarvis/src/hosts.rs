@@ -228,6 +228,11 @@ impl HostPool {
         })
     }
 
+    /// The hub (the write tools' follows, [`crate::follow`]).
+    pub fn hub(&self) -> &Arc<Hub> {
+        &self.hub
+    }
+
     /// Hear about every session seen, finishing a turn or ending, on every
     /// host, from now on.
     pub fn watch_work(&self) -> tokio::sync::mpsc::UnboundedReceiver<WorkSignal> {

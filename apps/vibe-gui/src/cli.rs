@@ -125,6 +125,7 @@ impl Cli {
             session: self.session.clone(),
             new_session: self.new_session,
             prompt: self.prompt.clone().filter(|p| !p.trim().is_empty()),
+            ..Default::default()
         })
     }
 }
@@ -309,6 +310,7 @@ mod tests {
             session: None,
             new_session: true,
             prompt: Some("--help me".into()),
+            ..Default::default()
         };
         for target in [
             None,

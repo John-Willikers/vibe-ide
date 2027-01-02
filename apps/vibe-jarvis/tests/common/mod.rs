@@ -111,12 +111,19 @@ pub struct Daemon {
 
 impl Daemon {
     pub async fn start(state: &Path) -> Self {
+        Self::start_with_path(state, None).await
+    }
+
+    /// [`start`](Self::start) with `path` as the agents' (and gh's)
+    /// `PATH` (a fake `gh` first on it).
+    pub async fn start_with_path(state: &Path, path: Option<std::ffi::OsString>) -> Self {
         let (stop_tx, stop_rx) = tokio::sync::oneshot::channel::<()>();
         // A restart can briefly find the old lock held: a sibling test
         // forking a child shares the lock's file description for a moment.
         let deadline = Instant::now() + T;
         let server = loop {
-            match vibed::Server::bind(state).await {
+            let path = path.clone();
+            match vibed::Server::bind_with_agent_path(state, move || path).await {
                 Ok(s) => break s,
                 Err(e) if Instant::now() < deadline => {
                     eprintln!("bind failed, retrying: {e:#}");

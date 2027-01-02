@@ -35,6 +35,15 @@ pub fn touch() {
     *LAST_INPUT.lock().unwrap_or_else(|e| e.into_inner()) = Some(Instant::now());
 }
 
+/// How long since the user typed or clicked in this app (`None`: not
+/// yet): a Jarvis follow doesn't switch under a busy user.
+pub fn since_app_input() -> Option<Duration> {
+    LAST_INPUT
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .map(|t| t.elapsed())
+}
+
 /// Idle time by this app's own input (since start when none yet).
 fn app_idle(started: Instant) -> Duration {
     let last = *LAST_INPUT.lock().unwrap_or_else(|e| e.into_inner());

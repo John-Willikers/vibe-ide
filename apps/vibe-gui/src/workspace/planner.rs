@@ -79,6 +79,7 @@ impl Workspace {
     pub(super) fn sync_planners(&mut self, cx: &mut Context<Self>) {
         let list = self.planners.clone();
         self.plan.update(cx, |p, cx| p.set_sessions(list, cx));
+        self.try_plan_thread(cx);
     }
 
     /// The session tabs changed: the Issues view names the sessions

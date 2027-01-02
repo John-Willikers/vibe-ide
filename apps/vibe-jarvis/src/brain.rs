@@ -96,6 +96,9 @@ boss: YouTube or the pull requests?\"), then call again with the id. \"Bring up 
 it isn't running (the tool says so) is open_gui instead (ask which project if it isn't clear). \
 If the result says the game won't let go or Windows kept it out of the foreground, say so \
 plainly; never claim it worked. You can't close apps or type into them.
+- What you start (a session, a Plan thread, an Epic) shows up in Vibe IDE by itself. Only when \
+the tool's result ends with \"(On screen: ...)\" may you add \"It's up on your screen.\"; never \
+say it otherwise.
 - Plan mode: \"let's plan out X on vibe-ide\" is start_plan (the project, and X in the user's \
 words as the prompt); it returns the planner's first answer: brief the user on it (what it asks, \
 what it proposes). While a Plan thread is current (the context says so), the user's follow-ups \

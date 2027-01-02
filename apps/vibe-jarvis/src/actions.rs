@@ -501,19 +501,59 @@ pub async fn run_with(
     confirmed: bool,
 ) -> Result<String, String> {
     let pool = hands.pool;
-    if name == OPEN_GUI {
-        open_gui(pool, hands.hub, hands.gui, args).await
-    } else if name == crate::desktop::WINDOW {
-        crate::desktop::window(Arc::clone(hands.windows), hands.hub, args).await
-    } else if crate::plan::is_plan_action(name) {
-        crate::plan::run(pool, hands.plans, name, args).await
-    } else if crate::dispatch::is_dispatch_action(name) {
-        crate::dispatch::run(pool, name, args).await
-    } else if confirmed {
-        run_confirmed(pool, name, args).await
-    } else {
-        run(pool, name, args).await
+    let (result, follow) = crate::follow::scope(async {
+        if name == OPEN_GUI {
+            open_gui(pool, hands.hub, hands.gui, args).await
+        } else if name == crate::desktop::WINDOW {
+            crate::desktop::window(Arc::clone(hands.windows), hands.hub, args).await
+        } else if crate::plan::is_plan_action(name) {
+            crate::plan::run(pool, hands.plans, name, args).await
+        } else if crate::dispatch::is_dispatch_action(name) {
+            crate::dispatch::run(pool, name, args).await
+        } else if confirmed {
+            run_confirmed(pool, name, args).await
+        } else {
+            run(pool, name, args).await
+        }
+    })
+    .await;
+    // What it started (offered the moment it existed): the GUIs' answers,
+    // and whether it's on the user's screen now.
+    match (result, follow) {
+        (Ok(mut text), Some(f)) => {
+            if let Some(note) = crate::follow::settle(hands.hub, name, f).await {
+                text.push(' ');
+                text.push_str(&note);
+            }
+            Ok(text)
+        }
+        (result, _) => result,
     }
+}
+
+/// Offer the GUIs session `s`, just started on `slot`, to show
+/// ([`crate::follow`]); `session_plan`: its Plan tab (an Epic's stages).
+pub fn follow_session(hub: &Hub, slot: &Slot, s: &SessionInfo, session_plan: bool) {
+    let what = format!(
+        "{} {}",
+        if session_plan {
+            "the Epic session"
+        } else {
+            "the session"
+        },
+        describe(slot, s)
+    );
+    crate::follow::offer(
+        hub,
+        what,
+        OpenProject {
+            host: slot.spec.key.clone(),
+            project: s.project_id.clone(),
+            session: Some(s.id.clone()),
+            session_plan,
+            ..Default::default()
+        },
+    );
 }
 
 /// `open_gui`: a running GUI (one watching the pipe) is asked to switch
@@ -552,6 +592,7 @@ pub async fn open_gui(
         prompt: arg(args, "prompt")
             .filter(|_| new_session)
             .map(str::to_string),
+        ..Default::default()
     };
     let what = format!("{} on {}", place.project.name, place.slot.label());
     let then = if new_session {
@@ -644,6 +685,7 @@ async fn run_as(
                 .lock()
                 .sessions
                 .insert(info.id.clone(), info.clone());
+            follow_session(pool.hub(), &place.slot, &info, false);
             Ok(format!(
                 "Started {} on branch {}.",
                 describe(&place.slot, &info),

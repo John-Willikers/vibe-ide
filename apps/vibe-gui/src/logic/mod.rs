@@ -35,6 +35,7 @@ pub mod github_import;
 pub mod host_browser;
 pub mod hosts;
 pub mod jarvis;
+pub mod jarvis_follow;
 pub mod key_setup;
 pub mod keymap;
 pub mod lost_sessions;

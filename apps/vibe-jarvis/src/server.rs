@@ -129,6 +129,14 @@ async fn client(stream: vibe_ipc::Stream, jarvis: Arc<Jarvis>) {
             Request::StopSpeaking => jarvis.stop_speaking(),
             Request::ResumeHeld => jarvis.resume_held(),
             Request::ClearHeld => jarvis.clear_held(),
+            Request::Followed {
+                id,
+                outcome,
+                gui,
+                why,
+            } => jarvis
+                .hub
+                .followed(id, crate::follow::FollowAck { outcome, gui, why }),
             Request::Listen
             | Request::Enroll
             | Request::CancelEnroll

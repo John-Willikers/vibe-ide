@@ -605,6 +605,8 @@ pub async fn run(
                 blocks: vec![ContentBlock::Text(words.to_string())],
             })
             .await?;
+            // A GUI showing it already leaves it be.
+            follow_thread(pool, &c, &s.project_id);
             let wait = desk.wait();
             let answer = answer_after(&slot, &s.id, before, wait).await?;
             Ok(format!(
@@ -683,6 +685,10 @@ pub async fn run(
             let ServerMsg::Plan(after) = reply else {
                 return Err(format!("unexpected reply: {reply:?}"));
             };
+            if after.error.is_none() {
+                // Its drafts panel lists the new issues.
+                follow_thread(pool, &current_of(&slot, &s), &s.project_id);
+            }
             let done: Vec<String> = after
                 .drafts
                 .iter()
@@ -726,6 +732,24 @@ pub async fn run(
     }
 }
 
+/// Offer the GUIs Plan thread `c` (of project `project_id`) to show
+/// ([`crate::follow`]).
+fn follow_thread(pool: &HostPool, c: &Current, project_id: &str) {
+    crate::follow::offer(
+        pool.hub(),
+        format!(
+            "the Plan thread \"{}\" ({} on {})",
+            c.title, c.project, c.host_label
+        ),
+        vibe_client::jarvis::OpenProject {
+            host: c.host.clone(),
+            project: project_id.to_string(),
+            plan_thread: Some(c.thread_id.clone()),
+            ..Default::default()
+        },
+    );
+}
+
 async fn start_plan(pool: &Arc<HostPool>, desk: &PlanDesk, args: &Value) -> Result<String, String> {
     let project = arg(args, "project").ok_or("project is required.")?;
     let place = crate::projects::resolve(pool, project, arg(args, "host")).await?;
@@ -756,6 +780,8 @@ async fn start_plan(pool: &Arc<HostPool>, desk: &PlanDesk, args: &Value) -> Resu
         .insert(info.id.clone(), info.clone());
     let c = current_of(&place.slot, &info);
     desk.set_current(Some(c.clone()));
+    // Shown now, while the planner thinks.
+    follow_thread(pool, &c, &info.project_id);
     let head = format!(
         "Started a Plan thread \"{}\" for {} on {} (id {}); it's the current one.",
         c.title,

@@ -61,6 +61,10 @@ pub enum JarvisEvent {
     /// Jarvis asks to open a project (switching hosts if needed), instead
     /// of starting a second GUI.
     Open(vibe_client::jarvis::OpenProject),
+    /// Jarvis started something: show it per "Follow Jarvis", without
+    /// bringing the window forward, and answer with
+    /// [`JarvisCenter::followed`].
+    Follow(Box<vibe_client::jarvis::Follow>),
 }
 
 pub struct JarvisCenter {
@@ -325,6 +329,10 @@ impl JarvisCenter {
                     cx.emit(JarvisEvent::Open(req.clone()));
                     return;
                 }
+                if let Event::Follow(f) = ev {
+                    cx.emit(JarvisEvent::Follow(f));
+                    return;
+                }
                 let said = matches!(ev, Event::Said(_) | Event::Panel(_));
                 let applied = logic::apply(&mut self.state, ev);
                 if said {
@@ -371,6 +379,22 @@ impl JarvisCenter {
         if self.connected() {
             let _ = self.asks.try_send(req);
         }
+    }
+
+    /// Tell Jarvis what this GUI did with follow `id`.
+    pub fn followed(
+        &mut self,
+        id: u64,
+        outcome: vibe_client::jarvis::FollowOutcome,
+        gui: String,
+        why: String,
+    ) {
+        self.send(Request::Followed {
+            id,
+            outcome,
+            gui,
+            why,
+        });
     }
 
     /// Stop Jarvis talking.
@@ -664,6 +688,7 @@ pub fn render_panel(
                             }),
                     )
                 })
+                .child(render_follow_setting(cx))
                 .child(
                     Button::new("jarvis-panel-close")
                         .ghost()
@@ -796,6 +821,35 @@ pub fn render_panel(
         .child(tabs)
         .child(div().flex_1().min_h_0().child(body))
         .children(ask_row)
+        .into_any_element()
+}
+
+/// The header's "Follow: On / Notice only / Off" menu (the GUI's own
+/// setting: the window never comes forward for a follow either way).
+fn render_follow_setting(cx: &App) -> AnyElement {
+    use crate::logic::jarvis_follow::FollowMode;
+    let current = crate::app_settings::get(cx).jarvis.follow;
+    Button::new("jarvis-follow-mode")
+        .ghost()
+        .xsmall()
+        .icon(Lucide::Eye)
+        .label(current.short_label())
+        .tooltip(
+            "Follow Jarvis: Vibe IDE switches to the session, Plan thread or Epic he \
+                     starts (a notice instead while you're typing or clicking here). The window \
+                     never comes forward for it.",
+        )
+        .dropdown_menu(move |menu: PopupMenu, _, _| {
+            FollowMode::ALL.into_iter().fold(menu, |menu, m| {
+                menu.item(
+                    PopupMenuItem::new(m.label())
+                        .checked(m == current)
+                        .on_click(move |_, _, cx| {
+                            crate::app_settings::change(cx, |s| s.jarvis.follow = m);
+                        }),
+                )
+            })
+        })
         .into_any_element()
 }
 

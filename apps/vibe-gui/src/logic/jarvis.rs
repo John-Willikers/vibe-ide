@@ -74,8 +74,9 @@ pub fn apply(state: &mut Option<PanelState>, ev: Event) -> Applied {
         // also arrives as a `Said`).
         // Gist cards are kept by the hover cache, not the panel.
         Event::Answer { .. } | Event::ToolResult { .. } | Event::Gist { .. } => Applied::default(),
-        // Handled by the app (#210's launch-or-switch), not the panel.
-        Event::Open(_) => Applied::default(),
+        // Handled by the app (#210's launch-or-switch, following Jarvis),
+        // not the panel.
+        Event::Open(_) | Event::Follow(_) => Applied::default(),
     }
 }
 

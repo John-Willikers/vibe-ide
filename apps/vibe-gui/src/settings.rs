@@ -304,6 +304,18 @@ impl Default for SystemSettings {
     }
 }
 
+/// The GUI's side of Jarvis (the Jarvis panel; Jarvis keeps his own
+/// settings).
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct JarvisSettings {
+    /// What the GUI does when Jarvis starts a session, Plan thread or
+    /// Epic: switch to it, a notice only, or nothing.
+    pub follow: crate::logic::jarvis_follow::FollowMode,
+    #[serde(flatten)]
+    pub extra: serde_json::Map<String, serde_json::Value>,
+}
+
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Settings {
@@ -338,6 +350,7 @@ pub struct Settings {
     pub updates: UpdateSettings,
     pub usage: UsageSettings,
     pub system: SystemSettings,
+    pub jarvis: JarvisSettings,
     /// Set just before the app quits to install an update: the next
     /// launch connects straight back to this host (and clears it).
     pub resume_after_update: Option<HostChoice>,
