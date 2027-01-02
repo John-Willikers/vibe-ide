@@ -252,6 +252,8 @@ pub fn app_config(
         // snappy tests turn it on.
         acks: false,
         background_after: vibe_jarvis::app::BACKGROUND_AFTER,
+        // No real desktop in tests (tests/windows.rs sets a fake one).
+        windows: Arc::new(vibe_jarvis::desktop::Unsupported),
     }
 }
 

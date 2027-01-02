@@ -119,6 +119,8 @@ pub fn registry() -> Vec<ToolSpec> {
     // Plan mode and the dispatcher (their read-only tools and write tools).
     tools.extend(crate::plan::specs());
     tools.extend(crate::dispatch::specs());
+    // Window control on the Windows PC (list_windows, window).
+    tools.extend(crate::desktop::specs());
     // The write tools, after the read-only ones.
     tools.extend(crate::actions::specs());
     tools
@@ -130,12 +132,17 @@ pub fn names() -> Vec<String> {
 }
 
 /// The tools a background job gets: the read-only ones but `escalate` (a
-/// job never acts, nor hands itself on).
+/// job never acts, nor hands itself on) and `list_windows` (the user's
+/// desktop is for the user's own turns).
 pub fn job_registry() -> Vec<ToolSpec> {
     registry()
         .into_iter()
         // Read-only, and no escalating from a job: a job never acts.
-        .filter(|t| t.read_only && t.name != crate::escalate::ESCALATE)
+        .filter(|t| {
+            t.read_only
+                && t.name != crate::escalate::ESCALATE
+                && t.name != crate::desktop::LIST_WINDOWS
+        })
         .collect()
 }
 
@@ -686,12 +693,16 @@ mod tests {
                 crate::plan::LIST_PLANS,
                 crate::plan::READ_PLAN,
                 crate::dispatch::LIST_ISSUES,
+                crate::desktop::LIST_WINDOWS,
             ]
         );
-        // Jobs get every read-only tool but escalate (no write tools).
-        let mut no_escalate = read_only.clone();
-        no_escalate.retain(|n| n != crate::escalate::ESCALATE);
-        assert_eq!(job_names(), no_escalate);
+        // Jobs get every read-only tool but escalate and list_windows (no
+        // write tools: no window either).
+        let mut for_jobs = read_only.clone();
+        for_jobs.retain(|n| n != crate::escalate::ESCALATE && n != crate::desktop::LIST_WINDOWS);
+        assert_eq!(job_names(), for_jobs);
+        assert!(!job_names().iter().any(|n| n == crate::desktop::WINDOW));
+        assert!(names().iter().any(|n| n == crate::desktop::WINDOW));
         for t in &tools {
             assert_eq!(
                 t.read_only,
