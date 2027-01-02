@@ -32,7 +32,8 @@
 //!   host a project is on; [`plan`]: Plan mode by voice (the current
 //!   Plan thread, its drafts published behind "do it"); [`dispatch`]:
 //!   starting work on issues on the host with room; [`mcp`]: the `vibe-jarvis mcp` server Claude
-//!   starts, which calls them over the pipe;
+//!   starts, which calls them over the pipe; [`follow`]: the GUIs
+//!   showing what the write tools started;
 //! - [`tray`]: the Windows tray icon, menu and Ask box;
 //! - [`voice`]: the text-to-speech engines and the speaker; [`ears`]:
 //!   the always-on microphone, wake word, push-to-talk and voice check;
@@ -52,6 +53,7 @@ pub mod context;
 pub mod dispatch;
 pub mod ears;
 pub mod escalate;
+pub mod follow;
 pub mod gate;
 pub mod gist_writer;
 pub mod gists;

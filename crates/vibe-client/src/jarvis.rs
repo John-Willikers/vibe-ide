@@ -105,6 +105,17 @@ pub enum Request {
     ResumeHeld,
     /// Drop what's held and waiting, unsaid (the Held tab's button).
     ClearHeld,
+    /// A GUI's answer to [`Event::Follow`]: what it did with it.
+    Followed {
+        id: u64,
+        outcome: FollowOutcome,
+        /// Which GUI ("vibe-gui 4242 on the server").
+        #[serde(default)]
+        gui: String,
+        /// Why it noticed or skipped ("typed 3 s ago", "already shown").
+        #[serde(default)]
+        why: String,
+    },
 }
 
 /// What the app sends.
@@ -142,8 +153,39 @@ pub enum Event {
         card: Option<Box<GistCard>>,
     },
     /// Open a project (on another host: switch to it first). Jarvis sends
-    /// it to a GUI that runs instead of starting a second one.
+    /// it to a GUI that runs instead of starting a second one
+    /// (`open_gui`: the window comes forward).
     Open(OpenProject),
+    /// Jarvis started something the user can look at (a session, a Plan
+    /// thread, an Epic): the GUIs watching show it, without bringing their
+    /// window forward, per their "Follow Jarvis" setting, and answer with
+    /// [`Request::Followed`]. Older GUIs skip it.
+    Follow(Box<Follow>),
+}
+
+/// What [`Event::Follow`] asks to show.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Follow {
+    /// Answered in [`Request::Followed`].
+    pub id: u64,
+    /// What it is, for the GUI's notice ("the session \"Fix the tray\"").
+    pub what: String,
+    /// Where it is. Never a new session: it was started already.
+    pub open: OpenProject,
+}
+
+/// What a GUI did with an [`Event::Follow`].
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum FollowOutcome {
+    /// It shows it now (its window wasn't brought forward).
+    Switched,
+    /// The user was busy in it: a notice with a Show button instead.
+    Noticed,
+    /// Nothing (Follow Jarvis is off, or it was shown already).
+    #[default]
+    Skipped,
 }
 
 /// "Open project X on host Y" (and maybe a session in it, or a new one):
@@ -163,6 +205,14 @@ pub struct OpenProject {
     pub new_session: bool,
     /// The new session's first prompt.
     pub prompt: Option<String>,
+    /// Show this Plan thread in the project's Plan tab (an id, or its
+    /// first 8 characters).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub plan_thread: Option<String>,
+    /// With [`session`](Self::session): its Plan tab (an Epic session's
+    /// stages) rather than its console or chat.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub session_plan: bool,
 }
 
 /// `vibe-gui`'s arguments to open `req` on `target`: `--remote HOST`,
@@ -984,6 +1034,79 @@ mod tests {
         assert!(!format!("{e:?}").contains("sk-1"));
         let back: EarsSettings = serde_json::from_str(&serde_json::to_string(&e).unwrap()).unwrap();
         assert_eq!(back, e);
+    }
+
+    #[test]
+    fn follow_round_trips_and_old_messages_still_parse() {
+        let ev = Event::Follow(Box::new(Follow {
+            id: 4,
+            what: "the Plan thread \"Tray menu\"".into(),
+            open: OpenProject {
+                host: "box".into(),
+                project: "demo".into(),
+                plan_thread: Some("abcd1234".into()),
+                ..Default::default()
+            },
+        }));
+        let back: Event = serde_json::from_str(&line(&ev)).unwrap();
+        assert_eq!(back, ev);
+        let epic = OpenProject {
+            project: "p".into(),
+            session: Some("s1".into()),
+            session_plan: true,
+            ..Default::default()
+        };
+        let back: OpenProject =
+            serde_json::from_str(&serde_json::to_string(&epic).unwrap()).unwrap();
+        assert_eq!(back, epic);
+        let ack = Request::Followed {
+            id: 4,
+            outcome: FollowOutcome::Noticed,
+            gui: "vibe-gui 7".into(),
+            why: "typed 2 s ago".into(),
+        };
+        assert_eq!(
+            line(&ack),
+            "{\"type\":\"followed\",\"id\":4,\"outcome\":\"noticed\",\"gui\":\"vibe-gui 7\",\
+             \"why\":\"typed 2 s ago\"}\n"
+        );
+        let back: Request = serde_json::from_str(&line(&ack)).unwrap();
+        assert_eq!(back, ack);
+        let bare: Request =
+            serde_json::from_str(r#"{"type":"followed","id":1,"outcome":"switched"}"#).unwrap();
+        assert_eq!(
+            bare,
+            Request::Followed {
+                id: 1,
+                outcome: FollowOutcome::Switched,
+                gui: String::new(),
+                why: String::new()
+            }
+        );
+        // An older Jarvis's Open (no plan_thread / session_plan) parses...
+        let old: Event = serde_json::from_str(
+            r#"{"type":"open","host":"box","project":"p","session":null,"new_session":true,"prompt":"go"}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            old,
+            Event::Open(OpenProject {
+                host: "box".into(),
+                project: "p".into(),
+                new_session: true,
+                prompt: Some("go".into()),
+                ..Default::default()
+            })
+        );
+        // ...and a plain Open is written as before (older GUIs read it).
+        assert_eq!(
+            line(&Event::Open(OpenProject {
+                project: "p".into(),
+                ..Default::default()
+            })),
+            "{\"type\":\"open\",\"host\":\"\",\"project\":\"p\",\"session\":null,\
+             \"new_session\":false,\"prompt\":null}\n"
+        );
     }
 
     #[tokio::test]

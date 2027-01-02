@@ -99,6 +99,7 @@ async fn open_gui_starts_the_gui_or_switches_the_running_one() {
             session: None,
             new_session: true,
             prompt: Some("fix the tray icon".into()),
+            ..Default::default()
         }
     );
     tokio::time::sleep(Duration::from_millis(200)).await;

@@ -46,7 +46,13 @@ pub struct Hub {
     acks: Mutex<crate::ack::Acks>,
     /// The last line timed's number.
     lines: std::sync::atomic::AtomicU64,
+    /// Follows sent to the GUIs ([`crate::follow`]) waiting for their
+    /// answers, by id.
+    follows: Mutex<std::collections::HashMap<u64, FollowTx>>,
+    next_follow: std::sync::atomic::AtomicU64,
 }
+
+type FollowTx = tokio::sync::mpsc::UnboundedSender<crate::follow::FollowAck>;
 
 /// A line of the user's waiting for its first sound.
 #[derive(Debug, Clone, Copy)]
@@ -102,6 +108,8 @@ impl Hub {
             latencies: Mutex::new(VecDeque::new()),
             acks: Mutex::new(crate::ack::Acks::new()),
             lines: std::sync::atomic::AtomicU64::new(0),
+            follows: Mutex::new(std::collections::HashMap::new()),
+            next_follow: std::sync::atomic::AtomicU64::new(0),
         });
         hub.ui.health(Health::Ok, health_tip(Health::Ok));
         hub
@@ -469,6 +477,63 @@ impl Hub {
             return false;
         }
         self.tx.send(Event::Open(req)).is_ok()
+    }
+
+    /// Ask the GUIs watching to show `open` (`what` Jarvis just started,
+    /// [`crate::follow`]): its id, how many watch, and where their answers
+    /// come. `None` when none watches (nothing is sent).
+    pub fn follow(
+        &self,
+        what: &str,
+        open: vibe_client::jarvis::OpenProject,
+    ) -> Option<(
+        u64,
+        usize,
+        tokio::sync::mpsc::UnboundedReceiver<crate::follow::FollowAck>,
+    )> {
+        let watchers = self.tx.receiver_count();
+        if watchers == 0 {
+            return None;
+        }
+        let id = self
+            .next_follow
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+            + 1;
+        let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+        self.follows
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(id, tx);
+        let ev = Event::Follow(Box::new(vibe_client::jarvis::Follow {
+            id,
+            what: what.to_string(),
+            open,
+        }));
+        if self.tx.send(ev).is_err() {
+            self.forget_follow(id);
+            return None;
+        }
+        Some((id, watchers, rx))
+    }
+
+    /// A GUI answered follow `id` (late or unknown ones are dropped).
+    pub fn followed(&self, id: u64, ack: crate::follow::FollowAck) {
+        if let Some(tx) = self
+            .follows
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(&id)
+        {
+            let _ = tx.send(ack);
+        }
+    }
+
+    /// Follow `id` is settled: later answers are dropped.
+    pub fn forget_follow(&self, id: u64) {
+        self.follows
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(&id);
     }
 
     /// A panel request waiting for a GUI ([`show_panel`](Self::show_panel)),

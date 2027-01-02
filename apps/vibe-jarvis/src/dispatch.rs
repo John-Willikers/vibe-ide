@@ -551,6 +551,14 @@ pub async fn run(pool: &Arc<HostPool>, name: &str, args: &Value) -> Result<Strin
                             .iter()
                             .map(|s| format!("\"{}\" (id {})", session_name(s), short_id(&s.id)))
                             .collect();
+                        // The first one started is shown (an Epic: its
+                        // coordinator, on its Plan tab).
+                        crate::actions::follow_session(
+                            pool.hub(),
+                            &place.slot,
+                            &list[0],
+                            matches!(mode, IssueSessionMode::Epic),
+                        );
                         {
                             let mut st = place.slot.lock();
                             for s in list {
