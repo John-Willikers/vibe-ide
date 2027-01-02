@@ -578,7 +578,12 @@ fn command_targets(command: &str) -> Result<Vec<String>, String> {
         // (".git", "head", "origin", "build/.git"): what it touches can't
         // be told from words.
         let mut targets: Vec<String> = Vec::new();
-        for part in bare.split(['/', '\\']).filter(|p| !p.is_empty()) {
+        // A leading "./" is just "here" ("rm -rf ./build" is "build"); ".."
+        // never gets this far.
+        for part in bare
+            .split(['/', '\\'])
+            .filter(|p| !p.is_empty() && *p != ".")
+        {
             let part_words = name_words(part);
             let mine: Vec<String> = part_words
                 .iter()
@@ -1480,6 +1485,11 @@ mod tests {
         let r = rule(&twice, &prompt("rm -rf build target"), &all);
         assert!(matches!(r, Rule::Unsure(_)), "{r:?}");
         assert!(yes(&rule(&twice, &prompt("rm -rf build/"), &all)));
+        assert!(yes(&rule(&twice, &prompt("rm -rf ./build"), &all)));
+        for other in ["rm -rf ./", "rm -rf ./.git", "rm -rf ./build/.."] {
+            let r = rule(&twice, &prompt(other), &all);
+            assert!(matches!(r, Rule::Unsure(_)), "{other}: {r:?}");
+        }
         s.subjects = vec!["s:dale".into()];
         assert!(!yes(&rule(&s, &a, &all)));
         let s = said(&["tell the tray one it can delete the build folder"]);

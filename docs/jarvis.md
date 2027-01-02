@@ -77,7 +77,8 @@ toasts.
     `..`, a glob (`*`, `?`), a `$` variable, a backtick, or an argument with
     no words in it (`.`), or an argument made only of command words
     (`.git`, `head`, `origin`, `files`, `build/.git`), is never matched by
-    rule: it goes to the check. Only the command itself (`rm`, `git`,
+    rule: it goes to the check (a leading `./` is fine: `rm -rf ./build` is
+    `build`). Only the command itself (`rm`, `git`,
     `clean`, `Remove-Item`, `delete`…) is skipped. Windows' `del /s build`
     and `rd /s build` always go to the check too (`/s` starts with `/`). The target:
     named in your words this turn (the session's title, its gist card's
@@ -98,8 +99,12 @@ toasts.
     come from): an Enter while text Jarvis typed is waiting, a `type_text`
     that presses Enter or types a line break (Shift+Enter runs the line in
     cmd, PowerShell or Terminal and submits many one-line forms; only in a
-    Discord, Slack, Teams, WhatsApp or Telegram window, by the last
-    screenshot's title, is it just a new line: `computer::SHIFT_ENTER_IS_NEWLINE`),
+    Discord, Slack, Teams, WhatsApp or Telegram desktop app, told by the
+    program of the last screenshot's window (`discord.exe`, `slack.exe`,
+    `ms-teams.exe` / `teams.exe`, `whatsapp.exe`, `telegram.exe`), never its
+    title, is it just a new line: a terminal in `discord-bot` or a browser
+    tab titled "Discord" isn't one, and neither is a window whose program
+    isn't known; `computer::SHIFT_ENTER_IS_NEWLINE`),
     a click while typed text waits (the Send button),
     or an intent that sends / posts / replies (`computer::classify_with`,
     `computer::SENDS`). That's `Family::Send`: it runs by rule only when

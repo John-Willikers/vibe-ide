@@ -268,7 +268,7 @@ pub fn classify_in(hands: &Hands<'_>, name: &str, args: &Value) -> (Tier, Option
             name,
             args,
             &hands.computer.typed(),
-            &hands.computer.shot_window(),
+            &hands.computer.shot_exe(),
         );
     }
     classify(hands.pool, name, args)
@@ -697,7 +697,7 @@ pub fn action_of(
                 n,
                 exact,
                 &hands.computer.typed(),
-                &hands.computer.shot_window(),
+                &hands.computer.shot_exe(),
             )
             .1
             .as_deref()

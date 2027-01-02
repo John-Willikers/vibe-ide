@@ -848,3 +848,71 @@ async fn the_step_budget_and_the_panic_stop_end_a_run() {
     c.add_words("hold up");
     assert!(c.stopped().is_some());
 }
+
+/// Shift+Enter is only a new line in a chat app's box, told by the
+/// window's program, never its title: a PowerShell window titled
+/// `C:\code\discord-bot` or a Chrome tab titled "Discord" may run or
+/// submit the line (asked); Discord itself doesn't (typed at once).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn shift_enter_is_a_new_line_only_in_a_chat_apps_own_program() {
+    setup_env();
+    let tmp = tempfile::tempdir().unwrap();
+    let window = |id: u64, title: &str, path: &str| WindowInfo {
+        id,
+        title: title.into(),
+        path: path.into(),
+        pid: id as u32 * 11,
+        shown: Shown::Normal,
+        fullscreen: false,
+        foreground: false,
+    };
+    let shell = window(
+        20,
+        r"C:\code\discord-bot",
+        r"C:\Windows\System32\WindowsPowerShell\v1.0\powershell.exe",
+    );
+    let chrome = window(
+        21,
+        "Discord",
+        r"C:\Program Files\Google\Chrome\Application\chrome.exe",
+    );
+    let discord = window(
+        22,
+        "Dale - Discord",
+        r"C:\Users\me\AppData\Local\Discord\app-1.0.9\Discord.exe",
+    );
+    let all = [shell.clone(), chrome.clone(), discord.clone()];
+    let (jarvis, fake, _) = with_screen(tmp.path(), all.to_vec()).await;
+    for w in &all {
+        fake.windows
+            .lock()
+            .unwrap()
+            .push((w.id, w.pid, Some(Rect::new(300, 100, 800, 600))));
+    }
+    let lines = |w: &WindowInfo| {
+        scripted(
+            &jarvis,
+            "what's up",
+            &format!(
+                "calls screenshot {} ;; type_text {}",
+                json!({"target": w.key()}),
+                json!({"text": "one\ntwo", "intent": "type two lines", "look": false})
+            ),
+        )
+    };
+    for w in [&shell, &chrome] {
+        let a = ask_ok(&jarvis, &lines(w)).await;
+        assert!(
+            a.contains("type_text said: NOT DONE YET"),
+            "{}: {a}",
+            w.title
+        );
+        assert!(
+            !fake.take_sent().iter().any(|s| matches!(s, Step::Char(_))),
+            "typed into {}",
+            w.title
+        );
+    }
+    let a = ask_ok(&jarvis, &lines(&discord)).await;
+    assert!(a.contains("type_text said: Done: type"), "{a}");
+}
