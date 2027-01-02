@@ -8,6 +8,7 @@
 //!   points (the tray, the voice of #207);
 //! - [`hosts`]: one connection per host, reconnecting with backoff;
 //!   [`snapshot`]: what each host pushed (sessions, events);
+//! - [`ack`]: the quick "On it." said the moment a line is taken;
 //! - [`style`]: the brief, the short and skinny, tell me more; spoken
 //!   text vs full text;
 //! - [`brain`]: the persistent `claude` ([`claude_check`]: finding it,
@@ -38,6 +39,7 @@
 //! - [`instance`], [`autostart`], [`settings`], [`logging`]: single
 //!   instance, start with Windows, `jarvis.json`, the log file.
 
+pub mod ack;
 pub mod actions;
 pub mod agents;
 pub mod announce;

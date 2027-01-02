@@ -34,6 +34,43 @@ pub struct Hub {
     last_user: Mutex<Option<std::time::Instant>>,
     /// Woken when the user talks or types to him.
     user_active: tokio::sync::Notify,
+    /// Bumped by every [`stop_speaking`](Hub::stop_speaking): speech still
+    /// streaming in from before it is dropped ([`crate::app`]).
+    speech_epoch: std::sync::atomic::AtomicU64,
+    /// The line being answered: when it was heard, for "end of speech →
+    /// first sound".
+    probe: Mutex<Option<Probe>>,
+    /// The latest of those times (tests, the debug log).
+    latencies: Mutex<VecDeque<Latency>>,
+    /// Which ack to say ([`crate::ack`]).
+    acks: Mutex<crate::ack::Acks>,
+    /// The last line timed's number.
+    lines: std::sync::atomic::AtomicU64,
+}
+
+/// A line of the user's waiting for its first sound.
+#[derive(Debug, Clone, Copy)]
+struct Probe {
+    /// Which line (the tag its speech is said with).
+    line: u64,
+    at: std::time::Instant,
+    /// The ack's sound was counted.
+    ack: bool,
+    /// Its answer comes from the brain (else only an ack is counted).
+    answer: bool,
+}
+
+/// How long a line waits for its first sound before it's forgotten.
+const PROBE_TTL: std::time::Duration = std::time::Duration::from_secs(300);
+/// Latencies kept.
+const LATENCIES: usize = 50;
+
+/// "End of speech → first sound" for one line.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Latency {
+    /// The sound was the ack (else the answer's first words).
+    pub ack: bool,
+    pub took: std::time::Duration,
 }
 
 /// Takes what Jarvis wants to bring up on his own ([`Hub::speak_up`]).
@@ -60,6 +97,11 @@ impl Hub {
             speak_up: Mutex::new(None),
             last_user: Mutex::new(None),
             user_active: tokio::sync::Notify::new(),
+            speech_epoch: std::sync::atomic::AtomicU64::new(0),
+            probe: Mutex::new(None),
+            latencies: Mutex::new(VecDeque::new()),
+            acks: Mutex::new(crate::ack::Acks::new()),
+            lines: std::sync::atomic::AtomicU64::new(0),
         });
         hub.ui.health(Health::Ok, health_tip(Health::Ok));
         hub
@@ -162,13 +204,164 @@ impl Hub {
             spoken
         };
         self.push_conv(Who::Jarvis, full, kept);
+        let tag = self.answer_tag();
         self.speaker
-            .say(if spoken.is_empty() { full } else { spoken });
+            .say_tagged(if spoken.is_empty() { full } else { spoken }, tag);
+        self.handed_over(tag);
+    }
+
+    /// Jarvis's answer whose `spoken` part was already said as it came
+    /// ([`say_part`](Self::say_part)): `full` into the panel, nothing
+    /// said again.
+    pub fn jarvis_answered_quietly(&self, full: &str, spoken: &str) {
+        log::info!("jarvis (streamed): {full}");
+        let spoken = spoken.trim();
+        let kept = if spoken == crate::ui::lead(full) {
+            ""
+        } else {
+            spoken
+        };
+        self.push_conv(Who::Jarvis, full, kept);
+    }
+
+    /// One sentence of an answer the brain is still writing, said now.
+    pub fn say_part(&self, text: &str) {
+        let tag = self.answer_tag();
+        self.speaker.say_tagged(text, tag);
+        self.handed_over(tag);
+    }
+
+    /// Answers can be said a sentence at a time as they come.
+    pub fn streams(&self) -> bool {
+        self.speaker.streams()
+    }
+
+    /// Say a ready-made ack (no panel line: the answer follows).
+    pub fn say_ack(&self, text: &str) {
+        self.debug(DebugKind::Voice, &format!("ack: \"{text}\""), "");
+        let tag = self.probe().map_or(0, |p| p.line);
+        self.speaker.say_ack(text, tag);
+    }
+
+    /// The ack for a line of `kind` (`None`: none this time).
+    pub fn pick_ack(&self, kind: crate::ack::Kind) -> Option<&'static str> {
+        self.acks
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .pick(kind)
+    }
+
+    /// Make the acks' audio ahead of time.
+    pub fn prepare_acks(&self) {
+        self.speaker.prepare(&crate::ack::all_phrases());
+    }
+
+    /// A line heard (or typed) at `at` is being answered: its first sound
+    /// is timed. `answer`: the brain answers it (else only its ack counts).
+    pub fn time_line(&self, at: std::time::Instant, answer: bool) {
+        let line = self.lines.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1;
+        *self.probe.lock().unwrap_or_else(|e| e.into_inner()) = Some(Probe {
+            line,
+            at,
+            ack: false,
+            answer,
+        });
+    }
+
+    fn probe(&self) -> Option<Probe> {
+        *self.probe.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// The tag for an answer's speech: the line being timed, while its
+    /// answer hasn't sounded yet (0: none).
+    fn answer_tag(&self) -> u64 {
+        self.probe().filter(|p| p.answer).map_or(0, |p| p.line)
+    }
+
+    /// Sound went out for what was said with `tag` (`ack`: an ack): the
+    /// line it answers, when it's the one being timed, is timed.
+    pub fn sounded(&self, ack: bool, tag: u64) {
+        if tag == 0 {
+            return;
+        }
+        let took = {
+            let mut probe = self.probe.lock().unwrap_or_else(|e| e.into_inner());
+            let Some(p) = probe.as_mut().filter(|p| p.line == tag) else {
+                return;
+            };
+            if p.at.elapsed() > PROBE_TTL {
+                *probe = None;
+                return;
+            }
+            let took = p.at.elapsed();
+            if ack {
+                if p.ack {
+                    return;
+                }
+                p.ack = true;
+                if !p.answer {
+                    *probe = None;
+                }
+            } else if !p.answer {
+                return;
+            } else {
+                *probe = None;
+            }
+            took
+        };
+        if !ack {
+            self.acks
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .answer_took(took);
+        }
+        {
+            let mut l = self.latencies.lock().unwrap_or_else(|e| e.into_inner());
+            if l.len() == LATENCIES {
+                l.pop_front();
+            }
+            l.push_back(Latency { ack, took });
+        }
+        self.debug(
+            DebugKind::Voice,
+            &format!(
+                "end of speech → first sound: {} ms ({})",
+                took.as_millis(),
+                if ack { "the ack" } else { "the answer" }
+            ),
+            "",
+        );
+    }
+
+    /// The latest "end of speech → first sound" times, oldest first.
+    pub fn latencies(&self) -> Vec<Latency> {
+        self.latencies
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .iter()
+            .copied()
+            .collect()
+    }
+
+    /// Words were handed to the speaker: when it can't tell when sound
+    /// starts (toasts), this is the moment.
+    fn handed_over(&self, tag: u64) {
+        if !self.speaker.reports_sound() {
+            self.sounded(false, tag);
+        }
     }
 
     /// Stop talking (the tray's "Stop talking", barge-in).
     pub fn stop_speaking(&self) {
+        self.speech_epoch
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         self.speaker.stop();
+    }
+
+    /// How many times he was stopped: an answer streaming in notices a
+    /// stop by this changing.
+    pub fn speech_epoch(&self) -> u64 {
+        self.speech_epoch.load(std::sync::atomic::Ordering::SeqCst)
     }
 
     /// A soft chime (a reminder, "I've got something").

@@ -46,6 +46,9 @@ pub struct Config {
     pub ears: Option<crate::ears::EarsSetup>,
     /// How he paces speaking up on his own ([`crate::announce`]).
     pub announce: crate::announce::AnnounceConfig,
+    /// Say a quick ack ("On it.") the moment a line is taken
+    /// ([`crate::ack`]).
+    pub acks: bool,
 }
 
 /// Env var: the `claude` to run as the brain (tests, unusual installs).
@@ -92,6 +95,7 @@ impl Config {
             voice: Some(VoiceSetup::real(crate::settings::default_path())),
             ears: Some(crate::ears::EarsSetup::real(crate::settings::default_path())),
             announce: crate::announce::AnnounceConfig::default(),
+            acks: true,
         }
     }
 }
@@ -216,6 +220,10 @@ impl Jarvis {
             recheck: tokio::sync::Notify::new(),
         });
         jarvis.publish_voice();
+        if jarvis.cfg.acks {
+            // Their audio made now: an ack plays with no wait.
+            jarvis.hub.prepare_acks();
+        }
         let writer = {
             let brain = Arc::clone(&jarvis.brain);
             crate::gist_writer::GistWriter::new(
@@ -375,6 +383,9 @@ impl Jarvis {
                 set_voice_state(&self.hub, VoiceState::Ready, "");
                 self.hub
                     .notice("My voice is in, boss. I'll talk from now on.");
+                if self.cfg.acks {
+                    self.hub.prepare_acks();
+                }
             }
             Err(e) => {
                 self.hub
@@ -436,6 +447,10 @@ impl Jarvis {
             v.stop();
         }
         v.set_settings(settings.clone());
+        if self.cfg.acks {
+            // Another voice or speed: the acks' audio made again.
+            self.hub.prepare_acks();
+        }
         if let Some(path) = self
             .cfg
             .voice
@@ -459,8 +474,10 @@ impl Jarvis {
     /// A typed question: into the conversation, to the brain, and the
     /// answer back (a toast and the panel).
     pub async fn ask(&self, text: &str) -> (String, bool) {
+        let at = std::time::Instant::now();
         self.hub.user_said(text);
-        self.answer(text).await
+        let t = self.answer_turn(text, at).await;
+        (t.text, t.is_error)
     }
 
     /// A spoken question (the ears heard it): like [`ask`](Self::ask).
@@ -472,17 +489,27 @@ impl Jarvis {
     /// A spoken question in a conversation: the answer, and whether the
     /// brain said the conversation is done ([`crate::ears::conversation::END`]).
     pub async fn converse(&self, text: &str) -> Turn {
+        self.converse_at(text, std::time::Instant::now()).await
+    }
+
+    /// [`converse`](Self::converse) with the moment the user stopped
+    /// talking ("end of speech → first sound" is timed from it).
+    pub async fn converse_at(&self, text: &str, heard: std::time::Instant) -> Turn {
         self.hub.user_spoke(text);
-        self.answer_turn(text).await
+        self.answer_turn(text, heard).await
     }
 
-    /// The user's `text` (already in the conversation): the answer.
-    async fn answer(&self, text: &str) -> (String, bool) {
-        let t = self.answer_turn(text).await;
-        (t.text, t.is_error)
+    /// Say the ack for `text` (when it gets one, [`crate::ack`]).
+    fn ack(&self, kind: Option<crate::ack::Kind>) {
+        if !self.cfg.acks || !self.hub.streams() {
+            return;
+        }
+        if let Some(phrase) = kind.and_then(|k| self.hub.pick_ack(k)) {
+            self.hub.say_ack(phrase);
+        }
     }
 
-    async fn answer_turn(&self, text: &str) -> Turn {
+    async fn answer_turn(&self, text: &str, heard: std::time::Instant) -> Turn {
         // Before anything: the gate hears every line, typed or spoken (a
         // "do it" confirms the read-back the brain then confirms).
         self.gate.heard(text);
@@ -518,6 +545,9 @@ impl Jarvis {
             return Turn::said(&reply);
         }
         self.jobs.take_turn_lines();
+        // Before the brain is asked: the ack, at once.
+        self.hub.time_line(heard, true);
+        self.ack(crate::ack::kind_of(text));
         let style = crate::style::Style::detect(text);
         self.hub
             .debug(DebugKind::Brain, &format!("style: {}", style.label()), "");
@@ -766,6 +796,7 @@ fn publish_voice(hub: &Hub, v: &VoiceSpeaker) {
 fn voice_report(hub: &Hub, r: VoiceReport) {
     match r {
         VoiceReport::Debug(text, detail) => hub.debug(DebugKind::Voice, &text, &detail),
+        VoiceReport::Sound { ack, tag } => hub.sounded(ack, tag),
         VoiceReport::Broken(why) => {
             hub.debug(
                 DebugKind::Voice,

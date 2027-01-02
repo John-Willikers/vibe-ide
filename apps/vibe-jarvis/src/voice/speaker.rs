@@ -35,15 +35,28 @@ pub enum VoiceReport {
     Recovered,
     /// A line for the debug log: `(text, detail)` (a silent fallback).
     Debug(String, String),
+    /// An utterance's first sound went out (`ack`: a ready-made ack;
+    /// `tag`: what it was said with, [`Speaker::say_tagged`]).
+    Sound { ack: bool, tag: u64 },
 }
 
 /// What the speaker's thread plays.
 #[derive(Debug, Clone, PartialEq)]
 enum Utterance {
-    Text(String),
+    /// Words, and the tag they were said with (0: none).
+    Text(String, u64),
+    /// A ready-made phrase (an ack): its audio from the cache when it was
+    /// made ahead ([`Speaker::prepare`]), else made now.
+    Ack(String, u64),
     /// The soft two-note chime ([`chime_samples`]).
     Chime,
+    /// Make these phrases' audio ahead of time (only while nothing else
+    /// waits; nothing is played).
+    Prepare(Vec<String>),
 }
+
+/// A phrase's audio, made ahead: the samples and their rate.
+type Made = Arc<(Vec<f32>, u32)>;
 
 /// Where [`VoiceReport`]s go.
 pub type Reporter = Arc<dyn Fn(VoiceReport) + Send + Sync>;
@@ -62,6 +75,19 @@ struct Shared {
     /// Why the last utterance couldn't be spoken (None: it could).
     broken: Mutex<Option<String>>,
     quit: AtomicBool,
+    /// Phrases made ahead ([`cache_key`] to their audio).
+    made: Mutex<std::collections::HashMap<String, Made>>,
+}
+
+/// The cache key of `text` spoken with `settings`: its audio depends on
+/// the engine, the voice and the speed.
+fn cache_key(settings: &VoiceSettings, text: &str) -> String {
+    format!(
+        "{}|{}|{}|{text}",
+        settings.engine,
+        settings.voice,
+        settings.clamped_speed()
+    )
 }
 
 fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
@@ -85,6 +111,17 @@ impl Shared {
     fn broke(&self, text: &str, why: &str) {
         log::warn!("voice: couldn't speak ({why}); toasting instead");
         self.toast(text);
+        *lock(&self.broken) = Some(why.to_string());
+        self.report(VoiceReport::Broken(why.to_string()));
+    }
+
+    /// Like [`broke`](Self::broke), but an ack goes to no toast ("On it."
+    /// as a notification is noise).
+    fn broke_quietly(&self, text: &str, why: &str, ack: bool) {
+        if !ack {
+            return self.broke(text, why);
+        }
+        log::warn!("voice: couldn't say the ack ({why})");
         *lock(&self.broken) = Some(why.to_string());
         self.report(VoiceReport::Broken(why.to_string()));
     }
@@ -142,6 +179,7 @@ impl VoiceSpeaker {
             reporter: Mutex::new(None),
             broken: Mutex::new(None),
             quit: AtomicBool::new(false),
+            made: Mutex::new(std::collections::HashMap::new()),
         });
         shared.configure();
         let s = Arc::clone(&shared);
@@ -169,6 +207,17 @@ impl VoiceSpeaker {
         self.shared.configure();
     }
 
+    /// How many of `phrases` are made ahead for the current settings
+    /// (tests, the debug log).
+    pub fn prepared(&self, phrases: &[String]) -> usize {
+        let settings = self.settings();
+        let made = lock(&self.shared.made);
+        phrases
+            .iter()
+            .filter(|p| made.contains_key(&cache_key(&settings, &speakable(p))))
+            .count()
+    }
+
     pub fn registry(&self) -> &Registry {
         &self.shared.registry
     }
@@ -194,17 +243,59 @@ impl Drop for VoiceSpeaker {
 
 impl Speaker for VoiceSpeaker {
     fn say(&self, text: &str) {
+        self.say_tagged(text, 0);
+    }
+
+    fn say_tagged(&self, text: &str, tag: u64) {
         let spoken = speakable(text);
         if spoken.is_empty() {
             return;
         }
-        lock(&self.shared.queue).push_back(Utterance::Text(spoken));
+        lock(&self.shared.queue).push_back(Utterance::Text(spoken, tag));
         self.shared.wake.notify_all();
     }
 
     fn chime(&self) {
         lock(&self.shared.queue).push_back(Utterance::Chime);
         self.shared.wake.notify_all();
+    }
+
+    fn say_ack(&self, text: &str, tag: u64) {
+        if !self.streams() {
+            // A toast for "On it." is noise.
+            return;
+        }
+        let spoken = speakable(text);
+        if spoken.is_empty() {
+            return;
+        }
+        lock(&self.shared.queue).push_back(Utterance::Ack(spoken, tag));
+        self.shared.wake.notify_all();
+    }
+
+    fn prepare(&self, phrases: &[String]) {
+        let phrases: Vec<String> = phrases
+            .iter()
+            .map(|p| speakable(p))
+            .filter(|p| !p.is_empty())
+            .collect();
+        if phrases.is_empty() {
+            return;
+        }
+        let mut q = lock(&self.shared.queue);
+        // One pass at a time: a newer one replaces one not started.
+        q.retain(|u| !matches!(u, Utterance::Prepare(_)));
+        q.push_back(Utterance::Prepare(phrases));
+        drop(q);
+        self.shared.wake.notify_all();
+    }
+
+    fn streams(&self) -> bool {
+        lock(&self.shared.settings).enabled && lock(&self.shared.broken).is_none()
+    }
+
+    fn reports_sound(&self) -> bool {
+        true
     }
 
     fn stop(&self) {
@@ -240,6 +331,23 @@ fn worker(s: &Shared) {
         if s.quit.load(Ordering::SeqCst) {
             return;
         }
+        // Phrases to make ahead, when nothing else waits: no sound, not
+        // "speaking".
+        let prepare = {
+            let mut q = lock(&s.queue);
+            if q.iter().all(|u| matches!(u, Utterance::Prepare(_))) {
+                match q.pop_front() {
+                    Some(Utterance::Prepare(p)) => Some(p),
+                    _ => None,
+                }
+            } else {
+                None
+            }
+        };
+        if let Some(phrases) = prepare {
+            prepare_some(s, phrases);
+            continue;
+        }
         s.speaking.store(true, Ordering::SeqCst);
         s.report(VoiceReport::Speaking(true));
         // One output stream for a run of utterances, closed when the
@@ -247,19 +355,24 @@ fn worker(s: &Shared) {
         let mut playback: Option<Box<dyn Playback>> = None;
         loop {
             // Taken with its stop flag under the queue's lock, so a stop
-            // can't fall between them.
+            // can't fall between them. Phrases to make ahead wait.
             let stop = Arc::new(AtomicBool::new(false));
             let utterance = {
                 let mut q = lock(&s.queue);
-                let Some(u) = q.pop_front() else {
+                let Some(i) = q.iter().position(|u| !matches!(u, Utterance::Prepare(_))) else {
+                    break;
+                };
+                let Some(u) = q.remove(i) else {
                     break;
                 };
                 *lock(&s.current) = Arc::clone(&stop);
                 u
             };
             let settings = lock(&s.settings).clone();
-            let text = match utterance {
-                Utterance::Text(t) => t,
+            let (text, ack, tag) = match utterance {
+                Utterance::Text(t, tag) => (t, false, tag),
+                Utterance::Ack(t, tag) => (t, true, tag),
+                Utterance::Prepare(_) => continue,
                 // No voice, no chime (and no toast for it).
                 Utterance::Chime if !settings.enabled => continue,
                 Utterance::Chime => {
@@ -279,27 +392,140 @@ fn worker(s: &Shared) {
                 }
             };
             if !settings.enabled {
-                s.toast(&text);
+                // A toast for "On it." is noise.
+                if !ack {
+                    s.toast(&text);
+                }
                 continue;
             }
             if playback.is_none() {
                 match s.out.open(&settings.output_device) {
                     Ok(p) => playback = Some(p),
                     Err(e) => {
-                        s.broke(&text, &e);
+                        s.broke_quietly(&text, &e, ack);
                         continue;
                     }
                 }
             }
             let pb = playback.as_mut().expect("opened");
-            if let Err(why) = say_one(s, pb.as_mut(), &settings, &text, &stop) {
+            let made = if ack {
+                lock(&s.made).get(&cache_key(&settings, &text)).cloned()
+            } else {
+                None
+            };
+            let said = match made {
+                Some(audio) => play_made(s, pb.as_mut(), &audio, &stop, tag),
+                None => say_one(s, pb.as_mut(), &settings, &text, &stop, (ack, tag)),
+            };
+            if let Err(why) = said {
                 playback = None;
-                s.broke(&text, &why);
+                s.broke_quietly(&text, &why, ack);
             }
         }
         drop(playback);
         s.speaking.store(false, Ordering::SeqCst);
         s.report(VoiceReport::Speaking(false));
+    }
+}
+
+/// Something to say is waiting (other than phrases to make ahead).
+fn more_waiting(s: &Shared) -> bool {
+    lock(&s.queue)
+        .iter()
+        .any(|u| !matches!(u, Utterance::Prepare(_)))
+}
+
+/// Wait for what `pb` holds to play, unless more is waiting to be said:
+/// then go on to it at once (it's made while this plays: no gap between
+/// an ack and the answer, or between sentences coming one by one).
+fn finish(s: &Shared, pb: &mut dyn Playback, stop: &AtomicBool) -> Result<(), String> {
+    if more_waiting(s) {
+        return Ok(());
+    }
+    pb.drain_or(stop, &|| more_waiting(s))
+}
+
+/// Play a phrase made ahead.
+fn play_made(
+    s: &Shared,
+    pb: &mut dyn Playback,
+    audio: &(Vec<f32>, u32),
+    stop: &AtomicBool,
+    tag: u64,
+) -> Result<(), String> {
+    if stop.load(Ordering::SeqCst) {
+        return Ok(());
+    }
+    pb.write(&audio.0, audio.1)?;
+    s.report(VoiceReport::Sound { ack: true, tag });
+    finish(s, pb, stop)?;
+    s.spoke();
+    Ok(())
+}
+
+/// Make `phrases`' audio with the current settings into the cache, one
+/// at a time, giving way to anything to say (the rest goes back in the
+/// queue, behind it).
+fn prepare_some(s: &Shared, phrases: Vec<String>) {
+    let settings = lock(&s.settings).clone();
+    if !settings.enabled {
+        return;
+    }
+    let opts = SpeakOptions {
+        voice: settings.voice.clone(),
+        speed: settings.clamped_speed(),
+    };
+    let never = AtomicBool::new(false);
+    let mut made = 0;
+    for (i, text) in phrases.iter().enumerate() {
+        if s.quit.load(Ordering::SeqCst) {
+            return;
+        }
+        if more_waiting(s) {
+            let rest = phrases[i..].to_vec();
+            let mut q = lock(&s.queue);
+            if !q.iter().any(|u| matches!(u, Utterance::Prepare(_))) {
+                q.push_back(Utterance::Prepare(rest));
+            }
+            return;
+        }
+        let key = cache_key(&settings, text);
+        if lock(&s.made).contains_key(&key) {
+            continue;
+        }
+        let mut samples = Vec::new();
+        let mut rate = 0;
+        let r = speak_chunks(
+            &s.registry,
+            &settings.engine,
+            &chunks(text),
+            &opts,
+            &never,
+            &mut |pcm, r| {
+                rate = r;
+                samples.extend_from_slice(pcm);
+                true
+            },
+        );
+        match r {
+            // Made by another engine than the one picked (it fell back):
+            // not kept, the next pass tries again.
+            Ok(spoken) if spoken.fell_back.is_none() && rate > 0 && !samples.is_empty() => {
+                lock(&s.made).insert(key, Arc::new((samples, rate)));
+                made += 1;
+            }
+            Ok(_) => {}
+            Err(e) => {
+                log::warn!("voice: couldn't make \"{text}\" ahead: {e}");
+                return;
+            }
+        }
+    }
+    if made > 0 {
+        s.report(VoiceReport::Debug(
+            format!("made {made} ack phrase(s) ahead"),
+            String::new(),
+        ));
     }
 }
 
@@ -310,12 +536,14 @@ fn say_one(
     settings: &VoiceSettings,
     text: &str,
     stop: &AtomicBool,
+    (ack, tag): (bool, u64),
 ) -> Result<(), String> {
     let opts = SpeakOptions {
         voice: settings.voice.clone(),
         speed: settings.clamped_speed(),
     };
     let mut write_err = None;
+    let mut sounded = false;
     // Sentence by sentence: the first plays while the next is made.
     let pieces = chunks(text);
     let result = speak_chunks(
@@ -329,7 +557,12 @@ fn say_one(
                 return false;
             }
             match pb.write(pcm, rate) {
-                Ok(()) => true,
+                Ok(()) => {
+                    if !std::mem::replace(&mut sounded, true) {
+                        s.report(VoiceReport::Sound { ack, tag });
+                    }
+                    true
+                }
                 Err(e) => {
                     write_err = Some(e);
                     false
@@ -360,7 +593,7 @@ fn say_one(
                     why,
                 ));
             }
-            pb.drain(stop)?;
+            finish(s, pb, stop)?;
             s.spoke();
             Ok(())
         }
@@ -556,19 +789,21 @@ pub(crate) mod tests {
         r.speaker.say("Another one.");
         r.speaker.say("And a third.");
         wait("speaking", || r.speaker.is_speaking());
-        wait("first one made", || r.local.said.lock().unwrap().len() == 1);
+        // What's queued is made while the first plays (no gap between
+        // them), and waits in the output.
+        wait("all made", || r.local.said.lock().unwrap().len() == 3);
         let t = Instant::now();
         r.speaker.stop();
         wait("stopped", || !r.speaker.is_speaking());
         assert!(t.elapsed() < Duration::from_secs(3));
         assert!(r.local.stopped.load(Ordering::SeqCst));
-        // The queued ones were dropped, not spoken or toasted.
+        // Nothing more made, spoken or toasted after the stop.
         std::thread::sleep(Duration::from_millis(50));
-        assert_eq!(r.local.said.lock().unwrap().len(), 1);
+        assert_eq!(r.local.said.lock().unwrap().len(), 3);
         assert!(r.toasts.0.lock().unwrap().is_empty());
         // It talks again afterwards.
         r.speaker.say("Back again.");
-        wait("spoken again", || r.local.said.lock().unwrap().len() == 2);
+        wait("spoken again", || r.local.said.lock().unwrap().len() == 4);
     }
 
     /// An engine that makes a piece's audio in one go, but holds any piece

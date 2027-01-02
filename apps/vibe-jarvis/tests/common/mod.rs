@@ -247,6 +247,9 @@ pub fn app_config(
         voice: None,
         ears: None,
         announce: Default::default(),
+        // Off: the ack would be one more thing said in every test; the
+        // snappy tests turn it on.
+        acks: false,
     }
 }
 

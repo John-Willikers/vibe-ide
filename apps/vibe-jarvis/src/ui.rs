@@ -71,6 +71,30 @@ pub trait Speaker: Send + Sync {
     /// A soft chime: "I've got something" without words (nothing
     /// without a voice: never a toast or a window).
     fn chime(&self) {}
+    /// Say a short ready-made phrase (an ack, [`crate::ack`]) at once:
+    /// its audio made ahead by [`prepare`](Self::prepare) when it could
+    /// be. Nothing without a voice (a toast for "On it." is noise).
+    /// `tag` comes back with its first sound
+    /// ([`crate::voice::speaker::VoiceReport::Sound`]).
+    fn say_ack(&self, _text: &str, _tag: u64) {}
+    /// [`say`](Self::say), with a `tag` that comes back with its first
+    /// sound (what it answers: "end of speech → first sound").
+    fn say_tagged(&self, text: &str, _tag: u64) {
+        self.say(text);
+    }
+    /// Make `phrases`' audio ahead of time, in the background (the acks).
+    fn prepare(&self, _phrases: &[String]) {}
+    /// It can speak an answer a sentence at a time as the brain writes
+    /// it (a voice that works; not toasts: one per sentence is noise).
+    fn streams(&self) -> bool {
+        false
+    }
+    /// It tells when sound starts
+    /// ([`crate::voice::speaker::VoiceReport::Sound`]); else what it is
+    /// handed counts as heard at once (a toast).
+    fn reports_sound(&self) -> bool {
+        false
+    }
 }
 
 /// The stub speaker: a toast per utterance.
