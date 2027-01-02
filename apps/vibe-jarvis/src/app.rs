@@ -530,7 +530,7 @@ impl Jarvis {
 
     /// Say the ack for `text` (when it gets one, [`crate::ack`]).
     fn ack(&self, kind: Option<crate::ack::Kind>) {
-        if !self.cfg.acks || !self.hub.streams() {
+        if !self.cfg.acks || !self.hub.streams() || self.user_talking() {
             return;
         }
         if let Some(phrase) = kind.and_then(|k| self.hub.pick_ack(k)) {
@@ -688,7 +688,7 @@ impl Jarvis {
             s.rearm();
         }
         self.hub.time_line(heard, false);
-        let phrase = (self.cfg.acks && self.hub.streams())
+        let phrase = (self.cfg.acks && self.hub.streams() && !self.user_talking())
             .then(|| self.hub.pick_ack(crate::ack::Kind::Adding))
             .flatten();
         if let Some(p) = phrase {
@@ -699,6 +699,15 @@ impl Jarvis {
             injected: true,
             ..Turn::default()
         }
+    }
+
+    /// Someone is talking right now (the ears heard voice this instant):
+    /// an ack would talk over them.
+    fn user_talking(&self) -> bool {
+        self.ears.as_ref().is_some_and(|e| {
+            e.control
+                .voice_active(std::time::Duration::from_millis(250))
+        })
     }
 
     fn lock_stream(&self) -> std::sync::MutexGuard<'_, Option<Arc<crate::reply::Streamed>>> {

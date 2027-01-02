@@ -3,6 +3,7 @@
 #![allow(dead_code)]
 
 pub mod ears;
+pub mod fake_ears;
 
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};

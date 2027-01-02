@@ -79,6 +79,15 @@ pub const CLOUD_MODELS: &[(&str, &str, &str)] = &[
     ),
 ];
 
+/// The endpoint `model` (one of [`CLOUD_MODELS`]) needs; OpenRouter's
+/// for any other.
+pub fn endpoint_of(model: &str) -> &'static str {
+    CLOUD_MODELS
+        .iter()
+        .find(|(id, _, _)| *id == model.trim())
+        .map_or(OPENROUTER_REALTIME_URL, |m| m.2)
+}
+
 /// The protocol a session speaks.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Protocol {
@@ -546,6 +555,8 @@ pub struct CloudStream {
     closed: bool,
     /// The session failed: every later call returns it.
     failed: Option<String>,
+    /// AssemblyAI: the latest `Turn` was a finished (formatted) one.
+    turn_end: bool,
 }
 
 impl std::fmt::Debug for CloudStream {
@@ -651,6 +662,7 @@ impl CloudStream {
             terminating: false,
             closed: false,
             failed: None,
+            turn_end: false,
         })
     }
 
@@ -730,6 +742,23 @@ impl CloudStream {
     /// Finished turns plus the one in progress.
     pub fn text(&self) -> String {
         self.turns.text()
+    }
+
+    /// The service says the speaker's turn is over: words were heard and
+    /// nothing is in progress since (Scribe: the last message was a
+    /// `committed_transcript`, which `commit_strategy=vad` sends at a
+    /// pause; AssemblyAI: the last `Turn` had `end_of_turn`, formatted).
+    /// New speech makes it false again.
+    pub fn turn_ended(&self) -> bool {
+        if self.turns.text().is_empty() {
+            return false;
+        }
+        match self.protocol {
+            Protocol::Scribe => {
+                self.segment > 0 && self.turns.get(self.segment).is_none_or(str::is_empty)
+            }
+            Protocol::AssemblyAi => self.turn_end,
+        }
     }
 
     /// The service greeted the session (`Begin`).
@@ -876,6 +905,11 @@ impl CloudStream {
                     .and_then(|t| t.as_str())
                     .unwrap_or_default();
                 self.turns.apply(order, transcript);
+                let flag = |k: &str| v.get(k).and_then(|b| b.as_bool());
+                // With `format_turns` the end comes twice: raw, then
+                // formatted (the one to keep).
+                self.turn_end = flag("end_of_turn").unwrap_or(false)
+                    && flag("turn_is_formatted").unwrap_or(true);
             }
             "Termination" => {
                 self.closed = true;

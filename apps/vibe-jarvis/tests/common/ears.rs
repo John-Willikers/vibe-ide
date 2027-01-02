@@ -189,6 +189,11 @@ pub struct RigOpts {
 
 /// The app with the ears on a scripted microphone.
 pub async fn ears_rig(opts: RigOpts) -> Rig {
+    ears_rig_with(opts, |_| {}).await
+}
+
+/// [`ears_rig`] with the listener's timings changed by `tweak`.
+pub async fn ears_rig_with(opts: RigOpts, tweak: impl FnOnce(&mut ListenerConfig)) -> Rig {
     setup_env();
     let tmp = tempfile::tempdir().unwrap();
     let print_path = tmp.path().join("voiceprint.json");
@@ -208,11 +213,16 @@ pub async fn ears_rig(opts: RigOpts) -> Rig {
             extra_args: vec![format!("--fake-state={}", state.display())],
             ..CheckConfig::default()
         },
-        listener: ListenerConfig {
-            mic_retry: Duration::from_millis(100),
-            enroll_speech: Duration::from_secs(15),
-            ..ListenerConfig::default()
+        listener: {
+            let mut l = ListenerConfig {
+                mic_retry: Duration::from_millis(100),
+                enroll_speech: Duration::from_secs(15),
+                ..ListenerConfig::default()
+            };
+            tweak(&mut l);
+            l
         },
+        gui_settings: None,
     });
     if opts.talking {
         cfg.voice = Some(VoiceSetup {

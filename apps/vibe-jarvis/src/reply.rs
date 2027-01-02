@@ -3,10 +3,12 @@
 //! they come ([`Streamed::sink`]), queued behind an ack still playing.
 //!
 //! What was said is kept for the panel line at the end. A stop (the
-//! tray's "Stop talking", a barge-in) cuts the message being said: its
-//! rest isn't said, a later message (the answer after a tool call, or to
-//! words the user added) is. When the conversation the line came in is
-//! closed meanwhile (dismissed), nothing more is said.
+//! tray's "Stop talking", a barge-in) cuts the message being said and
+//! pauses the rest: when the user then adds words (the barge-in was them
+//! talking), what's written from then on (the answer after a tool call,
+//! or to their words) is said; else nothing more is. When the
+//! conversation the line came in is closed meanwhile (dismissed),
+//! nothing more is said.
 
 use std::sync::{Arc, Mutex};
 
@@ -29,8 +31,11 @@ struct State {
     epoch: u64,
     /// Messages up to this one are cut (0: none).
     cut_upto: u32,
-    /// Nothing more is said.
+    /// Nothing more is said (the conversation closed).
     quiet: bool,
+    /// He was stopped: nothing is said until the user's words come in
+    /// ([`Streamed::rearm`]).
+    paused: bool,
     /// What was said, in order.
     said: Vec<String>,
     /// The newest message a piece came from.
@@ -63,8 +68,10 @@ impl Streamed {
         Arc::new(move |text: &str, message: u32| me.part(text, message))
     }
 
-    fn part(&self, text: &str, message: u32) {
-        let mut s = self.lock();
+    /// Look at the moment: the conversation closed (quiet); he was
+    /// stopped since last time (the message being said, `message`, is
+    /// cut and the rest paused).
+    fn check(&self, s: &mut State, message: u32) {
         if self
             .conversation
             .as_ref()
@@ -72,14 +79,19 @@ impl Streamed {
         {
             s.quiet = true;
         }
-        s.last_message = s.last_message.max(message);
         let epoch = self.hub.speech_epoch();
         if epoch != s.epoch {
-            // Stopped since: the message being said is cut.
             s.epoch = epoch;
             s.cut_upto = s.cut_upto.max(message);
+            s.paused = true;
         }
-        if s.quiet || message <= s.cut_upto {
+    }
+
+    fn part(&self, text: &str, message: u32) {
+        let mut s = self.lock();
+        s.last_message = s.last_message.max(message);
+        self.check(&mut s, message);
+        if s.quiet || s.paused || message <= s.cut_upto {
             return;
         }
         // A retry after a crash writes it again: said once.
@@ -91,16 +103,18 @@ impl Streamed {
         self.hub.say_part(text);
     }
 
-    /// More words from the user went in (a stop before them was about
-    /// them): what's written from now on is said. The message being
+    /// More words from the user went in (a stop just before was them
+    /// talking): what's written from now on is said. The message being
     /// written when he was stopped stays cut.
     pub fn rearm(&self) {
         let mut s = self.lock();
-        let epoch = self.hub.speech_epoch();
-        if epoch != s.epoch {
-            s.epoch = epoch;
+        let last = s.last_message;
+        self.check(&mut s, last);
+        if s.paused {
+            // Written while paused: part of what was cut.
             s.cut_upto = s.cut_upto.max(s.last_message);
         }
+        s.paused = false;
     }
 
     /// What was said, joined (empty: nothing).
@@ -113,16 +127,39 @@ impl Streamed {
         !self.lock().said.is_empty()
     }
 
-    /// Nothing more is to be said (the conversation closed meanwhile).
+    /// Nothing more is to be said: the conversation closed meanwhile, or
+    /// he was stopped and no words came after.
     pub fn quiet(&self) -> bool {
         let mut s = self.lock();
-        if self
-            .conversation
-            .as_ref()
-            .is_some_and(|c| !c.in_conversation())
-        {
-            s.quiet = true;
-        }
-        s.quiet
+        let last = s.last_message;
+        self.check(&mut s, last);
+        s.quiet || s.paused
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_stop_cuts_the_message_and_pauses_until_words_come() {
+        let (hub, ui) = crate::hub::tests::hub();
+        let s = Streamed::new(Arc::clone(&hub), None);
+        let sink = s.sink();
+        sink("On it, checking now.", 1);
+        // A barge-in: the rest of that message, and anything after, waits.
+        hub.stop_speaking();
+        sink("Still on that.", 1);
+        sink("The server's fine.", 2);
+        assert!(s.quiet());
+        // The user's words went in: later messages are said.
+        s.rearm();
+        assert!(!s.quiet());
+        sink("More of the old one.", 2);
+        sink("And the PC is fine too.", 3);
+        assert_eq!(s.said(), "On it, checking now. And the PC is fine too.");
+        // Said once, even when written again (a retry).
+        sink("And the PC is fine too.", 4);
+        assert_eq!(ui.toasts.lock().unwrap().len(), 2);
     }
 }

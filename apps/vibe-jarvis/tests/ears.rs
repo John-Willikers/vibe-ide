@@ -463,3 +463,36 @@ async fn a_lost_microphone_greys_out_and_comes_back_by_itself() {
     r.wait("the mic back again", || state(&r) == EarsState::Listening)
         .await;
 }
+
+#[tokio::test]
+#[ignore = "downloads the ears' models (~115 MB) once: run with --ignored"]
+async fn plain_talk_in_the_users_voice_stops_him_another_voice_doesnt() {
+    if !engines_here() {
+        return;
+    }
+    let r = rig_full(true, true).await;
+    let speaking = |r: &Rig| r.jarvis.hub.is_speaking();
+    r.jarvis
+        .hub
+        .notice("Here is a very long brief about everything, boss.");
+    r.wait("him talking", || speaking(&r)).await;
+    // Someone else talks over him (no wake word): he goes on.
+    let log = r.ears_log().len();
+    r.mic.say("her-hey-running");
+    r.wait_idle().await;
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    assert!(speaking(&r), "{:#?}", r.ears_log());
+    assert!(
+        !r.ears_log()[log..]
+            .iter()
+            .any(|l| l.starts_with("barge-in: you talked over him")),
+        "{:#?}",
+        r.ears_log()
+    );
+    // The user just talks over him: he stops, and the line is heard from
+    // its first word ("I told Jarvis...": about him, so ignored).
+    r.mic.say("me-told-jarvis");
+    r.wait_log("barge-in: you talked over him").await;
+    r.wait("him to stop", || !speaking(&r)).await;
+    r.wait_log("heard: \"I told jarvis").await;
+}

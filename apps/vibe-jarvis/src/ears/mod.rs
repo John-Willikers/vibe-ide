@@ -22,6 +22,7 @@ pub mod hotkey;
 pub mod listener;
 pub mod phrases;
 pub mod ring;
+pub mod stt;
 pub mod vad;
 
 use std::path::PathBuf;
@@ -51,6 +52,9 @@ pub struct EarsSetup {
     pub listener: ListenerConfig,
     /// The "talking to me?" model check.
     pub check: addressee::CheckConfig,
+    /// The GUI's settings file, for "same as dictation" speech to text;
+    /// `None`: none (that's local then).
+    pub gui_settings: Option<PathBuf>,
 }
 
 impl std::fmt::Debug for EarsSetup {
@@ -76,6 +80,7 @@ impl EarsSetup {
             engines: Arc::new(SherpaEngines::default()),
             listener: ListenerConfig::default(),
             check: addressee::CheckConfig::default(),
+            gui_settings: stt::gui_settings_path(),
         }
     }
 }
@@ -106,6 +111,7 @@ impl Ears {
         *control.device.lock().unwrap_or_else(|e| e.into_inner()) = settings.input_device.clone();
         control.set_voice_threshold(settings.voice_threshold);
         control.set_conversation_idle(idle_of(&settings));
+        control.set_stt(stt::SttConfig::of(&settings, setup.gui_settings.clone()));
         let print = setup
             .voiceprint_path
             .as_deref()
@@ -216,6 +222,15 @@ pub fn describe(u: &Utterance) -> String {
     if u.speech_before {
         d.push_str(", someone was talking just before the wake word");
     }
+    if u.barged {
+        d.push_str(", cut in while he talked");
+    }
+    if !u.stt.is_empty() {
+        d.push_str(&format!(
+            "; heard by {}, the text {:.2}s after the speech ended",
+            u.stt, u.latency
+        ));
+    }
     d
 }
 
@@ -258,8 +273,10 @@ impl Jarvis {
         })
         .await
         .unwrap_or_else(|e| Err(e.to_string()));
+        let stt = stt::resolve(&ears.control.stt_config()).label();
         self.hub.update_status(|s| {
             s.ears.enrolled = ears.control.voiceprint().is_some();
+            s.ears.stt = stt;
         });
         if let Err(why) = prepared {
             self.hub
@@ -331,12 +348,17 @@ impl Jarvis {
                 EarsEvent::ConversationClosed(why) => self.conversation_closed(why),
                 EarsEvent::Barge { phrase, .. } => {
                     // Cut him off at once; "hold up" / "Jarvis, stop" then
-                    // listen for what the user wants (a wake phrase is
-                    // already being heard).
+                    // listen for what the user wants (a wake phrase, or
+                    // plain talk, is already being heard).
                     self.hub.stop_speaking();
-                    if !phrase.wakes() {
+                    if phrase.is_some_and(|p| !p.wakes()) {
                         self.follow_up();
                     }
+                }
+                EarsEvent::Stt(label) => {
+                    self.hub
+                        .debug(DebugKind::Ears, &format!("speech to text: {label}"), "");
+                    self.hub.update_status(|s| s.ears.stt = label);
                 }
             }
         }
@@ -353,8 +375,13 @@ impl Jarvis {
         let Some(ears) = self.ears.clone() else {
             return;
         };
-        // "End of speech → first sound" is timed from here.
-        let heard = std::time::Instant::now();
+        // "End of speech → first sound" is timed from the end of the
+        // speech (the text came `latency` after it).
+        let heard = std::time::Instant::now()
+            .checked_sub(std::time::Duration::from_secs_f32(
+                u.latency.clamp(0.0, 30.0),
+            ))
+            .unwrap_or_else(std::time::Instant::now);
         let users = self.users_line(&ears, &u);
         if users && !self.act(&ears, &u, heard).await {
             // The user's words, taken here (a dismiss, a hold phrase, a
@@ -976,6 +1003,10 @@ impl Jarvis {
             .unwrap_or_else(|e| e.into_inner()) = settings.input_device.clone();
         ears.control.set_voice_threshold(settings.voice_threshold);
         ears.control.set_conversation_idle(idle_of(&settings));
+        ears.control.set_stt(stt::SttConfig::of(
+            &settings,
+            ears.setup.gui_settings.clone(),
+        ));
         *ears.settings.lock().unwrap_or_else(|e| e.into_inner()) = settings.clone();
         if let Some(path) = &ears.setup.settings_path {
             let mut s = crate::settings::JarvisSettings::load_from(path);
@@ -985,7 +1016,11 @@ impl Jarvis {
             }
         }
         let enabled = settings.enabled;
-        self.hub.update_status(|s| s.ears.settings = settings);
+        let stt = stt::resolve(&ears.control.stt_config()).label();
+        self.hub.update_status(|s| {
+            s.ears.settings = settings;
+            s.ears.stt = stt;
+        });
         // Turned off: stop the listening thread (and let the microphone
         // go); on again: start it.
         match (was.enabled, enabled) {
