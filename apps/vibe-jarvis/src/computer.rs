@@ -213,6 +213,9 @@ pub struct Focus {
     /// The focused control is a password field (UI Automation or a
     /// password Edit control); `None`: couldn't tell.
     pub password: Option<bool>,
+    /// The foreground app runs as administrator and Jarvis doesn't:
+    /// Windows drops input sent to it (UIPI) without saying so.
+    pub elevated: bool,
 }
 
 /// The screen and the input, as the OS offers them. Calls may block for
@@ -313,6 +316,7 @@ impl FakeScreen {
                 control_class: "RichEditD2DPT".into(),
                 password: Some(false),
                 secure: false,
+                elevated: false,
             }),
             ..Default::default()
         }
@@ -1802,6 +1806,14 @@ async fn check(ctx: &Ctx<'_>, name: &str, args: &Value) -> Result<(Shot, Plan), 
     let plan = plan(&shot, name, args)?;
     let screen = Arc::clone(&computer.screen);
     let focus = blocking(move || screen.focus()).await?;
+    if focus.elevated {
+        return Err(format!(
+            "\"{}\" runs as administrator, and Windows doesn't let my clicks or keys reach an \
+             app like that (I won't ask for more rights). Nothing was done; the user has to do \
+             this part.",
+            focus.title
+        ));
+    }
     if focus.secure {
         return Err(
             "The secure desktop is up (a User Account Control prompt, the lock screen or \

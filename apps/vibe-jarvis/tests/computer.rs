@@ -387,6 +387,23 @@ async fn no_typing_into_a_password_field_and_no_input_over_an_unnamed_game() {
     )
     .await;
     assert!(a.starts_with("click said: Done"), "{a}");
+    fake.take_sent();
+
+    // An app running as administrator in front: Windows would drop the
+    // input, so nothing is sent.
+    fake.focus.lock().unwrap().elevated = true;
+    let a = ask_ok(
+        &jarvis,
+        &q(
+            "click ok in hollow knight",
+            "click",
+            json!({"x": 10, "y": 10, "intent": "close the notice"}),
+        ),
+    )
+    .await;
+    assert!(a.contains("runs as administrator"), "{a}");
+    fake.focus.lock().unwrap().elevated = false;
+    assert!(fake.take_sent().is_empty());
 
     // The secure desktop (UAC): nothing.
     fake.focus.lock().unwrap().secure = true;

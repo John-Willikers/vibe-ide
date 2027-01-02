@@ -27,15 +27,21 @@ use std::ffi::c_void;
 use std::sync::mpsc;
 use std::time::Duration;
 
-use windows_sys::Win32::Foundation::{HWND, LPARAM, POINT, RECT};
+use windows_sys::Win32::Foundation::{CloseHandle, HANDLE, HWND, LPARAM, POINT, RECT};
 use windows_sys::Win32::Graphics::Gdi::{
     BI_RGB, BITMAPINFO, BITMAPINFOHEADER, BitBlt, CAPTUREBLT, CreateCompatibleDC, CreateDIBSection,
     DIB_RGB_COLORS, DeleteDC, DeleteObject, EnumDisplayMonitors, GdiFlush, GetDC, GetMonitorInfoW,
     HDC, HMONITOR, MONITORINFO, MONITORINFOEXW, ReleaseDC, SRCCOPY, SelectObject,
 };
+use windows_sys::Win32::Security::{
+    GetTokenInformation, TOKEN_ELEVATION, TOKEN_QUERY, TokenElevation,
+};
 use windows_sys::Win32::Storage::Xps::PrintWindow;
 use windows_sys::Win32::System::StationsAndDesktops::{
     CloseDesktop, DESKTOP_READOBJECTS, GetUserObjectInformationW, OpenInputDesktop, UOI_NAME,
+};
+use windows_sys::Win32::System::Threading::{
+    GetCurrentProcess, OpenProcess, OpenProcessToken, PROCESS_QUERY_LIMITED_INFORMATION,
 };
 use windows_sys::Win32::UI::HiDpi::{
     DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, GetDpiForMonitor, MDT_EFFECTIVE_DPI,
@@ -259,6 +265,50 @@ fn uia_password() -> Option<bool> {
     rx.recv_timeout(UIA_WAIT).ok().flatten()
 }
 
+/// Whether `process`'s token is elevated (`None`: its token can't be
+/// read, as an elevated process's isn't from a normal one).
+unsafe fn token_elevated(process: HANDLE) -> Option<bool> {
+    // SAFETY: the token handle is checked and closed; the struct's size
+    // is passed.
+    unsafe {
+        let mut token: HANDLE = std::ptr::null_mut();
+        if OpenProcessToken(process, TOKEN_QUERY, &mut token) == 0 {
+            return None;
+        }
+        let mut e = TOKEN_ELEVATION::default();
+        let mut len = 0u32;
+        let ok = GetTokenInformation(
+            token,
+            TokenElevation,
+            (&mut e as *mut TOKEN_ELEVATION).cast::<c_void>(),
+            std::mem::size_of::<TOKEN_ELEVATION>() as u32,
+            &mut len,
+        );
+        CloseHandle(token);
+        (ok != 0).then_some(e.TokenIsElevated != 0)
+    }
+}
+
+/// Process `pid` runs as administrator and this one doesn't (UIPI drops
+/// our input to it).
+fn foreign_admin(pid: u32) -> bool {
+    // SAFETY: the process handle is checked and closed.
+    unsafe {
+        if token_elevated(GetCurrentProcess()) == Some(true) {
+            return false;
+        }
+        let h = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
+        if h.is_null() {
+            // Not even that: a protected or elevated process.
+            return true;
+        }
+        let elevated = token_elevated(h);
+        CloseHandle(h);
+        // An unreadable token: elevated (a normal app's always reads).
+        elevated != Some(false)
+    }
+}
+
 /// The input desktop isn't the user's ("Default"): UAC, the lock screen.
 fn secure_desktop() -> bool {
     // SAFETY: the desktop handle is checked and closed; the name buffer's
@@ -456,6 +506,7 @@ impl ScreenBackend for Win32 {
             f.title = title(front);
             f.class = class(front);
             f.path = exe_path(pid);
+            f.elevated = foreign_admin(pid);
             let mut gti = GUITHREADINFO {
                 cbSize: std::mem::size_of::<GUITHREADINFO>() as u32,
                 ..Default::default()
