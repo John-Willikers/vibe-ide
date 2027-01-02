@@ -2,157 +2,17 @@
 //! engines' tests, `tests/ears.rs`, need ~115 MB of models). Tones stand
 //! in for speech: a loud one's onset is the wake word, a quiet one is talk
 //! without it; the transcriber says what the test queued; the voice check
-//! hears a tone's pitch (the user talks at 200 Hz, others at 700 Hz).
+//! hears a tone's pitch (the user talks at 200 Hz, others at 700 Hz): see
+//! `common/fake_ears.rs`. The cloud transcriber's: `tests/ears_cloud.rs`.
 #![cfg(unix)]
 
 mod common;
 
-use std::collections::VecDeque;
-use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use common::ears::*;
+use common::fake_ears::*;
 use vibe_client::jarvis::Who;
-use vibe_jarvis::ears::engines::{Engines, Heard, Phrase, Stt, VoiceCheck, Wake};
-use vibe_jarvis::ears::enroll::{self, Voiceprint};
-
-const USER_HZ: f32 = 200.0;
-const OTHER_HZ: f32 = 700.0;
-
-#[derive(Clone, Default)]
-struct FakeEngines {
-    /// What the transcriber hears next, one per utterance.
-    heard: Arc<Mutex<VecDeque<Heard>>>,
-    /// The voice check fails (its model broke, it errors).
-    check_fails: Arc<std::sync::atomic::AtomicBool>,
-}
-
-impl FakeEngines {
-    fn will_hear(&self, text: &str, confidence: f32) {
-        self.heard.lock().unwrap().push_back(Heard {
-            text: text.into(),
-            confidence: Some(confidence),
-        });
-    }
-}
-
-struct FakeWake {
-    loud: bool,
-}
-
-impl Wake for FakeWake {
-    fn push(&mut self, samples: &[f32]) -> Option<Phrase> {
-        let rms = (samples.iter().map(|s| s * s).sum::<f32>() / samples.len().max(1) as f32).sqrt();
-        if rms > 0.15 && !self.loud {
-            self.loud = true;
-            return Some(Phrase::HeyJarvis);
-        }
-        if rms < 0.02 {
-            self.loud = false;
-        }
-        None
-    }
-}
-
-struct FakeStt(Arc<Mutex<VecDeque<Heard>>>);
-
-impl Stt for FakeStt {
-    fn push(&mut self, _samples: &[f32]) {}
-    fn finish(&mut self) -> Heard {
-        self.0.lock().unwrap().pop_front().unwrap_or_default()
-    }
-}
-
-/// The pitch, as a direction: 100 Hz and under one way, 700 Hz and over
-/// at a right angle.
-struct Pitch;
-
-/// [`Pitch`], unless the engines say the check fails.
-struct MaybePitch(Arc<std::sync::atomic::AtomicBool>);
-
-impl VoiceCheck for MaybePitch {
-    fn embed(&self, s: &[f32]) -> Result<Vec<f32>, String> {
-        if self.0.load(std::sync::atomic::Ordering::SeqCst) {
-            return Err("the speaker model failed".into());
-        }
-        Pitch.embed(s)
-    }
-}
-
-impl VoiceCheck for Pitch {
-    fn embed(&self, s: &[f32]) -> Result<Vec<f32>, String> {
-        // Only the tone counts, not the microphone's faint noise.
-        let loud = |v: f32| v.abs() > 0.01;
-        let crossings = s
-            .windows(2)
-            .filter(|w| (w[0] < 0.0) != (w[1] < 0.0) && (loud(w[0]) || loud(w[1])))
-            .count();
-        let voiced = s.iter().filter(|v| loud(**v)).count().max(1);
-        let hz = crossings as f32 * 16_000.0 / (2.0 * voiced as f32);
-        let a = ((hz - 100.0) / 600.0).clamp(0.0, 1.0) * std::f32::consts::FRAC_PI_2;
-        Ok(vec![a.cos(), a.sin()])
-    }
-}
-
-impl Engines for FakeEngines {
-    fn prepare(&self, _progress: &mut dyn FnMut(&str)) -> Result<(), String> {
-        Ok(())
-    }
-    fn wake(&self) -> Result<Box<dyn Wake>, String> {
-        Ok(Box::new(FakeWake { loud: false }))
-    }
-    fn stt(&self) -> Result<Box<dyn Stt>, String> {
-        Ok(Box::new(FakeStt(Arc::clone(&self.heard))))
-    }
-    fn voice(&self) -> Result<Arc<dyn VoiceCheck>, String> {
-        Ok(Arc::new(MaybePitch(Arc::clone(&self.check_fails))))
-    }
-}
-
-/// `secs` of a tone.
-fn tone(hz: f32, amp: f32, secs: f32) -> Vec<f32> {
-    (0..(secs * 16_000.0) as usize)
-        .map(|i| (i as f32 * std::f32::consts::TAU * hz / 16_000.0).sin() * amp)
-        .collect()
-}
-
-/// The wake word and a request, in `hz`'s voice.
-fn wake(hz: f32) -> Vec<f32> {
-    tone(hz, 0.4, 1.5)
-}
-
-/// Talk without the wake word.
-fn talk(hz: f32) -> Vec<f32> {
-    tone(hz, 0.08, 1.2)
-}
-
-async fn fake_rig(talking: bool) -> (Rig, FakeEngines) {
-    fake_rig_with(talking, true).await
-}
-
-async fn fake_rig_with(talking: bool, enrolled: bool) -> (Rig, FakeEngines) {
-    let engines = FakeEngines::default();
-    let print = Voiceprint {
-        model: enroll::model_id().into(),
-        embedding: Pitch.embed(&tone(USER_HZ, 0.3, 1.0)).unwrap(),
-        made_ms: 1,
-        seconds: 20.0,
-    };
-    let rig = ears_rig(RigOpts {
-        engines: Arc::new(engines.clone()),
-        voiceprint: enrolled.then_some(print),
-        talking,
-    })
-    .await;
-    (rig, engines)
-}
-
-fn answers(r: &Rig) -> usize {
-    r.conv()
-        .iter()
-        .filter(|(w, t)| *w == Who::Jarvis && t.starts_with("You asked"))
-        .count()
-}
 
 #[tokio::test]
 async fn the_users_wake_is_answered_other_voices_are_not() {
@@ -217,18 +77,6 @@ fn set_idle(r: &Rig, secs: u32) {
     settings.conversation_idle_secs = secs;
     r.jarvis
         .ears_request(vibe_client::jarvis::Request::SetEars { settings });
-}
-
-fn in_conv(r: &Rig) -> bool {
-    r.jarvis.hub.status().ears.conversation
-}
-
-/// The user says `text` without the wake word (and it's heard).
-async fn say(r: &Rig, e: &FakeEngines, text: &str) {
-    r.wait_idle().await;
-    e.will_hear(text, 0.8);
-    r.mic.play(&talk(USER_HZ));
-    r.wait_idle().await;
 }
 
 #[tokio::test]
@@ -447,32 +295,81 @@ async fn muting_closes_it() {
 }
 
 #[tokio::test]
-async fn barge_in_keeps_the_conversation_and_he_never_hears_himself() {
+async fn plain_talk_in_the_users_voice_stops_him_and_keeps_its_first_words() {
     let (r, e) = fake_rig(true).await;
     e.will_hear("A jarvis what's running", 0.8);
     r.mic.play(&wake(USER_HZ));
     r.wait_said(Who::Jarvis, "You asked: What's running").await;
     r.wait("him talking", || r.jarvis.hub.is_speaking()).await;
     assert!(in_conv(&r));
-    // Talk while he speaks (no barge-in phrase): not captured.
+    r.wait_idle().await;
+    // The user just talks over him (no "hold up"): he stops, and the line
+    // is heard from its first word.
+    e.will_hear("Actually check the build first", 0.8);
+    r.mic.play(&talk(USER_HZ));
+    r.wait_log("barge-in: you talked over him (voice").await;
+    r.wait("him to stop", || !r.jarvis.hub.is_speaking()).await;
+    r.wait_said(Who::Jarvis, "You asked: Actually check the build first")
+        .await;
+    assert!(in_conv(&r));
+    // All of the talk went to the transcriber (1.2 s of it), not just
+    // what came after the voice check.
+    let kept = toned_secs(&e.last_audio());
+    assert!(kept > 1.1, "{kept} s of the line kept");
+    // "Hold up" on its own stops him and he listens on.
+    r.wait_idle().await;
+    e.will_hear("Tell me about the tests", 0.8);
+    r.mic.play(&talk(USER_HZ));
+    r.wait_said(Who::Jarvis, "You asked: Tell me about the tests")
+        .await;
+    r.wait("him talking again", || r.jarvis.hub.is_speaking())
+        .await;
+    r.wait_idle().await;
+    e.will_hear("Hold up", 0.8);
     let log = r.ears_log().len();
     r.mic.play(&talk(USER_HZ));
+    r.wait_log("command: Stop").await;
+    assert!(!r.jarvis.hub.is_speaking());
+    assert!(
+        r.ears_log()[log..]
+            .iter()
+            .any(|l| l.starts_with("barge-in: you talked over him")),
+        "{:#?}",
+        r.ears_log()
+    );
+    assert!(in_conv(&r));
+    say(&r, &e, "What's next").await;
+    r.wait_said(Who::Jarvis, "You asked: What's next").await;
+}
+
+#[tokio::test]
+async fn another_voice_talking_while_he_speaks_doesnt_stop_him() {
+    let (r, e) = fake_rig(true).await;
+    e.will_hear("A jarvis what's running", 0.8);
+    r.mic.play(&wake(USER_HZ));
+    r.wait_said(Who::Jarvis, "You asked: What's running").await;
+    r.wait("him talking", || r.jarvis.hub.is_speaking()).await;
+    r.wait_idle().await;
+    // Someone else (the TV, a friend on Discord) talks over him.
+    let log = r.ears_log().len();
+    r.mic.play(&tone(OTHER_HZ, 0.08, 2.0));
+    r.wait_log("barge-in ignored: talk in another voice").await;
     r.wait_idle().await;
     tokio::time::sleep(Duration::from_millis(300)).await;
+    assert!(r.jarvis.hub.is_speaking());
     assert!(
         !r.ears_log()[log..].iter().any(|l| l.starts_with("heard:")),
         "{:#?}",
         r.ears_log()
     );
-    assert!(r.jarvis.hub.is_speaking());
-    // "Hey Jarvis, hold up": he stops, the conversation stays open.
+    // "Hey Jarvis, hold up" in the user's voice: he stops, the
+    // conversation stays open.
     e.will_hear("A jarvis hold up", 0.8);
     r.mic.play(&wake(USER_HZ));
     r.wait_log("barge-in: \"hey Jarvis\"").await;
     r.wait_log("command: Stop").await;
     assert!(!r.jarvis.hub.is_speaking());
     assert!(in_conv(&r));
-    // And the next line needs no wake word.
     say(&r, &e, "What's next").await;
     r.wait_said(Who::Jarvis, "You asked: What's next").await;
 }
@@ -813,7 +710,7 @@ async fn a_line_in_flight_when_dismissed_isnt_answered() {
 }
 
 #[tokio::test]
-async fn his_talk_ends_a_line_and_is_never_part_of_it() {
+async fn his_talk_never_cuts_the_users_line_off() {
     let (r, e) = fake_rig(true).await;
     e.will_hear("A jarvis what's running", 0.8);
     r.mic.play(&wake(USER_HZ));
@@ -824,33 +721,47 @@ async fn his_talk_ends_a_line_and_is_never_part_of_it() {
     r.wait_log("conversation: listening").await;
     r.wait_idle().await;
     // The user starts a long line; he starts talking (a notice) in the
-    // middle of it: the line ends there, he isn't cut off.
+    // middle of it: he stops, the line goes on to its end.
     e.will_hear("And the build", 0.8);
     r.mic.play(&tone(USER_HZ, 0.08, 8.0));
     r.wait_log("conversation: hearing you").await;
     r.jarvis.hub.notice("A long brief, boss.");
-    r.wait_log("he started talking: the line ends there").await;
+    r.wait_log("he started talking while you were: he stops, your line goes on")
+        .await;
+    r.wait("him to stop", || !r.jarvis.hub.is_speaking()).await;
     r.wait_log("heard: \"And the build\"").await;
-    assert!(r.jarvis.hub.is_speaking());
-    let heard = r
-        .ears_log()
+    let heard = heard_lines(&r)
         .into_iter()
         .find(|l| l.starts_with("heard: \"And the build\""))
         .unwrap();
-    let secs: f32 = heard
-        .split(", ")
-        .find_map(|p| p.strip_suffix(" s")?.parse().ok())
-        .unwrap();
-    assert!(secs < 7.0, "{heard}");
-    // The rest of the line, over him: not heard.
+    assert!(heard_secs(&heard) > 8.0, "{heard}");
+    assert!(toned_secs(&e.last_audio()) > 7.9);
     r.wait_idle().await;
     tokio::time::sleep(Duration::from_millis(300)).await;
-    let lines = r
-        .ears_log()
-        .iter()
-        .filter(|l| l.starts_with("heard:"))
-        .count();
-    assert_eq!(lines, 2, "{:#?}", r.ears_log());
+    assert_eq!(heard_lines(&r).len(), 2, "{:#?}", r.ears_log());
+}
+
+#[tokio::test]
+async fn a_pause_mid_sentence_doesnt_split_the_line() {
+    let (r, e) = fake_rig(false).await;
+    e.will_hear("A jarvis what's running", 0.8);
+    r.mic.play(&wake(USER_HZ));
+    r.wait_said(Who::Jarvis, "You asked: What's running").await;
+    r.wait_idle().await;
+    // "And the... [a second to think] ...server": one line.
+    e.will_hear("And the server", 0.8);
+    let mut line = talk(USER_HZ);
+    line.extend(pause(1.0));
+    line.extend(talk(USER_HZ));
+    r.mic.play(&line);
+    r.wait_said(Who::Jarvis, "You asked: And the server").await;
+    r.wait_idle().await;
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    let lines = heard_lines(&r);
+    assert_eq!(lines.len(), 2, "{lines:#?}");
+    assert!(heard_secs(&lines[1]) > 3.3, "{}", lines[1]);
+    assert!(toned_secs(&e.last_audio()) > 2.3);
+    assert!(lines[1].contains("heard by local"), "{}", lines[1]);
 }
 
 #[tokio::test]
@@ -885,4 +796,24 @@ async fn a_do_it_read_back_keeps_it_open_and_a_dismiss_drops_it() {
             .contains("dropped 1 read-back(s) waiting for \"do it\"")),
         "{log:#?}"
     );
+}
+
+#[tokio::test]
+async fn long_talk_in_another_voice_is_checked_a_few_times_then_left_alone() {
+    let (r, e) = fake_rig(true).await;
+    r.jarvis.hub.notice("A very long brief, boss.");
+    r.wait("him talking", || r.jarvis.hub.is_speaking()).await;
+    let checks = || e.checks.load(std::sync::atomic::Ordering::SeqCst);
+    let before = checks();
+    // 9 s of someone else talking without a break: longer than the voice
+    // activity kept (5 s), so its start slides; still one run, settled
+    // after three checks.
+    r.mic.play(&tone(OTHER_HZ, 0.08, 9.0));
+    r.wait_log("barge-in ignored: talk in another voice").await;
+    r.wait_idle().await;
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert!(r.jarvis.hub.is_speaking());
+    let ran = checks() - before;
+    assert!(ran <= 3, "the voice check ran {ran} times");
+    assert!(heard_lines(&r).is_empty(), "{:#?}", r.ears_log());
 }

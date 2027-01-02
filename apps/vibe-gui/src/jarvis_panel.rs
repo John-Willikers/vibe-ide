@@ -81,6 +81,11 @@ pub struct JarvisCenter {
     eleven_voice: Entity<InputState>,
     /// What those fields were last filled from (Jarvis's settings).
     eleven_synced: Option<(vibe_client::jarvis::ElevenLabsSettings, String)>,
+    /// The Ears tab's cloud speech-to-text key fields (the key, the
+    /// variable naming it) and what they were last filled from.
+    stt_key: Entity<InputState>,
+    stt_key_env: Entity<InputState>,
+    stt_synced: Option<vibe_client::jarvis::CloudSttSettings>,
     /// The hover cards.
     gists: Entity<GistCache>,
     _link: Task<()>,
@@ -129,6 +134,8 @@ impl JarvisCenter {
         let eleven_key = field("sk_…  (stored in plain text)", true);
         let eleven_key_env = field(concat!("default: ", "ELEVENLABS_API_KEY"), false);
         let eleven_voice = field("or paste a voice id", false);
+        let stt_key = field("sk-or-…  (stored in plain text)", true);
+        let stt_key_env = field("default: OPENROUTER_API_KEY / VIBE_STT_API_KEY", false);
         let sub = cx.subscribe_in(&input, window, |this, _, ev: &InputEvent, window, cx| {
             if let InputEvent::PressEnter { .. } = ev {
                 this.ask(window, cx);
@@ -166,6 +173,9 @@ impl JarvisCenter {
             eleven_key_env,
             eleven_voice,
             eleven_synced: None,
+            stt_key,
+            stt_key_env,
+            stt_synced: None,
             gists,
             _link: link,
             _tick: tick,
@@ -223,6 +233,48 @@ impl JarvisCenter {
         );
         set(&self.eleven_voice, voice, window, cx);
         self.eleven_synced = Some(now);
+    }
+
+    /// Fill the cloud speech-to-text key fields from Jarvis's settings
+    /// when those changed (not while the user types).
+    fn sync_stt_fields(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(now) = self
+            .state
+            .as_ref()
+            .map(|s| s.status.ears.settings.cloud_stt.clone())
+        else {
+            return;
+        };
+        if self.stt_synced.as_ref() == Some(&now) {
+            return;
+        }
+        let set = |f: &Entity<InputState>, v: &str, window: &mut Window, cx: &mut Context<Self>| {
+            f.update(cx, |f, cx| f.set_value(v.to_string(), window, cx));
+        };
+        set(
+            &self.stt_key,
+            now.api_key.as_deref().unwrap_or_default(),
+            window,
+            cx,
+        );
+        set(
+            &self.stt_key_env,
+            now.api_key_env.as_deref().unwrap_or_default(),
+            window,
+            cx,
+        );
+        self.stt_synced = Some(now);
+    }
+
+    /// Send the cloud speech-to-text key fields to Jarvis (the Ears tab's
+    /// Save).
+    pub fn save_stt(&mut self, cx: &mut Context<Self>) {
+        let Some(base) = self.state.as_ref().map(|s| s.status.ears.settings.clone()) else {
+            return;
+        };
+        let text = |f: &Entity<InputState>| f.read(cx).value().to_string();
+        let settings = logic::with_cloud_stt(&base, &text(&self.stt_key), &text(&self.stt_key_env));
+        self.send(Request::SetEars { settings });
     }
 
     /// Send the ElevenLabs fields to Jarvis (the Voice tab's Save).
@@ -286,6 +338,7 @@ impl JarvisCenter {
                     return;
                 }
                 self.sync_eleven_fields(window, cx);
+                self.sync_stt_fields(window, cx);
             }
         }
         cx.notify();
@@ -964,6 +1017,9 @@ fn render_ears(state: &PanelState, center: &Entity<JarvisCenter>, cx: &App) -> A
             )
     };
     let mut body = v_flex()
+        .id("jarvis-ears")
+        .size_full()
+        .overflow_y_scroll()
         .gap_3()
         .p_3()
         .child(div().text_sm().child(logic::ears_text(e, now)))
@@ -992,9 +1048,124 @@ fn render_ears(state: &PanelState, center: &Entity<JarvisCenter>, cx: &App) -> A
         }
         body = body.child(lines);
     }
+    let stt = {
+        let send = send.clone();
+        let base = s.clone();
+        Button::new("jarvis-ears-stt")
+            .small()
+            .outline()
+            .label(s.stt.label())
+            .disabled(!on)
+            .dropdown_menu(move |menu: PopupMenu, _, _| {
+                vibe_client::jarvis::SttChoice::ALL
+                    .iter()
+                    .fold(menu, |menu, choice| {
+                        let send = send.clone();
+                        let next = vibe_client::jarvis::EarsSettings {
+                            stt: *choice,
+                            ..base.clone()
+                        };
+                        menu.item(
+                            PopupMenuItem::new(choice.label())
+                                .checked(base.stt == *choice)
+                                .on_click(move |_, _, cx| {
+                                    send(Request::SetEars {
+                                        settings: next.clone(),
+                                    })(cx)
+                                }),
+                        )
+                    })
+            })
+            .into_any_element()
+    };
+    let cloud = (s.stt == vibe_client::jarvis::SttChoice::Cloud).then(|| {
+        let c = center.read(cx);
+        let weak = center.downgrade();
+        let model = {
+            let send = send.clone();
+            let base = s.clone();
+            let current = if s.cloud_stt.model.trim().is_empty() {
+                vibe_voice::cloud::DEFAULT_CLOUD_MODEL.to_string()
+            } else {
+                s.cloud_stt.model.trim().to_string()
+            };
+            let label = vibe_voice::cloud::CLOUD_MODELS
+                .iter()
+                .find(|(id, _, _)| *id == current)
+                .map_or_else(|| current.clone(), |m| m.1.to_string());
+            Button::new("jarvis-ears-stt-model")
+                .small()
+                .outline()
+                .label(label)
+                .dropdown_menu(move |menu: PopupMenu, _, _| {
+                    vibe_voice::cloud::CLOUD_MODELS
+                        .iter()
+                        .fold(menu, |menu, (id, label, _)| {
+                            let send = send.clone();
+                            let mut next = base.clone();
+                            next.cloud_stt.model = id.to_string();
+                            // The model's own endpoint.
+                            next.cloud_stt.base_url = String::new();
+                            menu.item(
+                                PopupMenuItem::new(label.to_string())
+                                    .checked(current == *id)
+                                    .on_click(move |_, _, cx| {
+                                        send(Request::SetEars {
+                                            settings: next.clone(),
+                                        })(cx)
+                                    }),
+                            )
+                        })
+                })
+                .into_any_element()
+        };
+        v_flex()
+            .gap_2()
+            .child(row("Model", model))
+            .child(row(
+                "API key",
+                Input::new(&c.stt_key).small().into_any_element(),
+            ))
+            .child(row(
+                "Key variable",
+                Input::new(&c.stt_key_env).small().into_any_element(),
+            ))
+            .child(
+                h_flex()
+                    .gap_2()
+                    .child(
+                        Button::new("jarvis-ears-stt-save")
+                            .small()
+                            .primary()
+                            .label("Save")
+                            .disabled(!on)
+                            .on_click(move |_, _, cx| {
+                                let _ = weak.update(cx, |c, cx| c.save_stt(cx));
+                            }),
+                    )
+                    .child(div().text_xs().text_color(theme.muted_foreground).child(
+                        "An OpenRouter key for Scribe, an AssemblyAI key for AssemblyAI. \
+                         When the cloud fails, that line is heard locally and the Debug tab \
+                         says why.",
+                    )),
+            )
+            .into_any_element()
+    });
     body.child(row("Listening", toggle))
         .child(row("Hotkey", hotkey))
         .child(row("Microphone", device))
+        .child(row("Speech to text", stt))
+        .children(cloud)
+        .child(
+            div()
+                .text_xs()
+                .text_color(theme.muted_foreground)
+                .child(logic::stt_text(e)),
+        )
+        .child(div().text_xs().text_color(theme.muted_foreground).child(
+            "The wake word and the voice check always run on this PC; audio goes to the \
+             cloud only after \"hey Jarvis\", the hotkey, or in a conversation.",
+        ))
         .into_any_element()
 }
 

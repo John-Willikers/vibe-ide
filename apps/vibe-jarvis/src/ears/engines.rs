@@ -8,6 +8,7 @@
 use std::sync::atomic::AtomicBool;
 use std::sync::{Arc, Mutex};
 
+use vibe_voice::cloud::CloudOptions;
 use vibe_voice::kws::{Keyword, KeywordSpotter};
 use vibe_voice::models::{EarsModel, Model, StreamingModel};
 use vibe_voice::speaker_id::SpeakerEmbedder;
@@ -97,6 +98,25 @@ pub trait Stt: Send {
     fn push(&mut self, samples: &[f32]);
     /// The utterance is over: the whole text.
     fn finish(&mut self) -> Heard;
+    /// The service says the speaker's turn is over (a cloud model's own
+    /// end of turn); a local one never does (the listener's silence
+    /// timer ends its lines).
+    fn turn_ended(&mut self) -> bool {
+        false
+    }
+    /// It broke (a cloud session that couldn't open or dropped): why. The
+    /// listener then hears the line locally.
+    fn failed(&mut self) -> Option<String> {
+        None
+    }
+    /// Something to say in the debug log about the last `finish`.
+    fn take_note(&mut self) -> Option<String> {
+        None
+    }
+    /// What it is, for the debug log.
+    fn label(&self) -> String {
+        "local".into()
+    }
 }
 
 /// Speaker embeddings.
@@ -111,8 +131,14 @@ pub trait Engines: Send + Sync {
     /// panel now and then. An error means the ears can't work.
     fn prepare(&self, progress: &mut dyn FnMut(&str)) -> Result<(), String>;
     fn wake(&self) -> Result<Box<dyn Wake>, String>;
+    /// The local transcriber.
     fn stt(&self) -> Result<Box<dyn Stt>, String>;
     fn voice(&self) -> Result<Arc<dyn VoiceCheck>, String>;
+    /// A cloud streaming transcriber ([`super::stt::CloudStt`]: the live
+    /// dictation session); it connects in the background.
+    fn cloud_stt(&self, opts: &CloudOptions) -> Box<dyn Stt> {
+        Box::new(super::stt::CloudStt::start(opts.clone()))
+    }
 }
 
 /// The spotter's boost for the phrases (sherpa-onnx's default is 1.0).
@@ -251,6 +277,10 @@ impl Stt for SherpaStt {
             text,
             confidence: self.0.confidence(),
         }
+    }
+
+    fn label(&self) -> String {
+        "local: Zipformer".into()
     }
 }
 
