@@ -1078,7 +1078,8 @@ fn render_voice(state: &PanelState, center: &Entity<JarvisCenter>, cx: &App) -> 
     };
     let voice = {
         let base = s.clone();
-        let (options, current, label) = logic::voice_menu(&v.voices, &s.voice);
+        let (options, current, label) =
+            logic::voice_menu(&v.voices, &s.voice, !logic::is_elevenlabs(&s));
         menu(
             "jarvis-voice-voice",
             label,

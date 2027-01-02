@@ -224,6 +224,7 @@ pub fn option_label(
 pub fn voice_menu(
     voices: &[vibe_client::jarvis::VoiceOption],
     picked: &str,
+    fixed_list: bool,
 ) -> (Vec<(String, String)>, String, String) {
     let default = voices
         .first()
@@ -236,8 +237,13 @@ pub fn voice_menu(
             .skip(1)
             .map(|o| (o.id.clone(), o.label.clone())),
     );
-    // The default picked by name is the default.
-    let current = if voices.first().is_some_and(|d| d.id == picked) {
+    // The default picked by name is the default; so, with a fixed voice
+    // list (Kokoro), is a voice the engine no longer has (v0.19's "af"):
+    // the engine speaks its default. An ElevenLabs voice id pasted in may
+    // not be listed and is still used: it shows as itself.
+    let known = voices.iter().skip(1).any(|o| o.id == picked);
+    let is_default = voices.first().is_some_and(|d| d.id == picked);
+    let current = if picked.is_empty() || is_default || (!known && fixed_list) {
         String::new()
     } else {
         picked.to_string()
@@ -589,7 +595,7 @@ mod tests {
             v("af_heart", "Heart (American woman), grade A"),
             v("bm_george", "George (British man), grade C"),
         ];
-        let (entries, current, label) = voice_menu(&voices, "");
+        let (entries, current, label) = voice_menu(&voices, "", true);
         assert_eq!(
             entries,
             [
@@ -610,15 +616,24 @@ mod tests {
         assert_eq!(current, "");
         assert_eq!(label, "Michael (American man), grade C+ (default)");
         // The default picked by name checks the default entry.
-        let (_, current, label) = voice_menu(&voices, "am_michael");
+        let (_, current, label) = voice_menu(&voices, "am_michael", true);
         assert_eq!(current, "");
         assert!(label.ends_with("(default)"));
-        let (_, current, label) = voice_menu(&voices, "bm_george");
+        let (_, current, label) = voice_menu(&voices, "bm_george", true);
         assert_eq!(current, "bm_george");
         assert_eq!(label, "George (British man), grade C");
-        // A voice the engine doesn't have shows its id.
-        assert_eq!(voice_menu(&voices, "gone").2, "gone");
-        assert_eq!(voice_menu(&[], "").0, [(String::new(), "Default".into())]);
+        // A stale voice (v0.19's "af") shows, and checks, the default.
+        let (_, current, label) = voice_menu(&voices, "af", true);
+        assert_eq!(current, "");
+        assert_eq!(label, "Michael (American man), grade C+ (default)");
+        // A pasted ElevenLabs id, not listed, is still the one used.
+        let (_, current, label) = voice_menu(&voices, "JBFqnCBsd6RMkjVDRZzb", false);
+        assert_eq!(current, "JBFqnCBsd6RMkjVDRZzb");
+        assert_eq!(label, "JBFqnCBsd6RMkjVDRZzb");
+        assert_eq!(
+            voice_menu(&[], "", true).0,
+            [(String::new(), "Default".into())]
+        );
     }
 
     #[test]

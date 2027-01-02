@@ -300,6 +300,9 @@ fn is_path(w: &str) -> bool {
     if w.starts_with("~/") || w.starts_with("./") || w.starts_with("../") || w.contains('\\') {
         return true;
     }
+    if fraction(w).is_some() {
+        return false;
+    }
     let slashes = w.matches('/').count();
     if slashes >= 2
         || (slashes == 1
@@ -320,6 +323,13 @@ fn is_path(w: &str) -> bool {
         return true;
     }
     false
+}
+
+/// `24/7`, `1/2`, `3/5`: numerals on both sides of one slash.
+fn fraction(w: &str) -> Option<(&str, &str)> {
+    let (a, b) = w.split_once('/')?;
+    let num = |s: &str| !s.is_empty() && s.len() <= 6 && s.chars().all(|c| c.is_ascii_digit());
+    (num(a) && num(b)).then_some((a, b))
 }
 
 /// A commit hash, a session id or a uuid.
@@ -408,6 +418,18 @@ fn numberish(w: &str, prev: Option<&str>) -> Option<String> {
             return Some(year(y));
         }
         return Some(dotted(&plain));
+    }
+    if let Some((a, b)) = fraction(w) {
+        return Some(match (a, b) {
+            ("24", "7") => "twenty-four seven".to_string(),
+            ("1", "2") => "a half".to_string(),
+            ("1", "3") => "a third".to_string(),
+            ("2", "3") => "two thirds".to_string(),
+            ("1", "4") => "a quarter".to_string(),
+            ("3", "4") => "three quarters".to_string(),
+            // 3/5 tests: "three out of five".
+            (a, b) => format!("{} out of {}", number_text(a), number_text(b)),
+        });
     }
     // 2-3, 10-20: "two to three"
     if let Some((a, b)) = w.split_once('-')
@@ -809,6 +831,17 @@ mod tests {
             "Run answer prompt now."
         );
         assert_eq!(speakable("yes/no"), "yes or no");
+        // Numerals either side of a slash are a fraction, not a path.
+        assert_eq!(
+            speakable("On call 24/7, half is 1/2, and 3/5 passed."),
+            "On call twenty-four seven, half is a half, and three out of five passed."
+        );
+        assert_eq!(speakable("See 2024/12/01 logs"), "See logs");
+        // Blobs aren't read.
+        let blob = format!("Hash {} done.", "ab".repeat(40));
+        assert_eq!(speakable(&blob), "Hash done.");
+        let digits = "9".repeat(3_000);
+        assert_eq!(speakable(&format!("It's {digits}.")), "It's.");
     }
 
     #[test]
