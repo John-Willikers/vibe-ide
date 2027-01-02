@@ -264,7 +264,68 @@ pub fn app_config(
         background_after: vibe_jarvis::app::BACKGROUND_AFTER,
         // No real desktop in tests (tests/windows.rs sets a fake one).
         windows: Arc::new(vibe_jarvis::desktop::Unsupported),
+        // The fake claude's authorizer: AUTHORIZED only when the user's
+        // words have HAIKU-YES in them (HAIKU-FAIL: an error). Slow
+        // machines get longer than the real 3 s.
+        authorize: vibe_jarvis::authorize::HaikuConfig {
+            timeout: Duration::from_secs(20),
+            extra_args: vec![format!("--fake-state={}", state.display())],
+            ..vibe_jarvis::authorize::HaikuConfig::new(tmp.join("authorize"))
+        },
     }
+}
+
+/// The fake claude's state folder for `jarvis` (its `--fake-state`).
+pub fn fake_state(jarvis: &vibe_jarvis::app::Jarvis) -> PathBuf {
+    jarvis
+        .cfg
+        .brain
+        .extra_args
+        .iter()
+        .find_map(|a| a.strip_prefix("--fake-state="))
+        .map(PathBuf::from)
+        .expect("a --fake-state")
+}
+
+/// `words || script N`: the user says `words` and the fake claude follows
+/// `script` (kept in a file, so the words the gate hears are only
+/// `words`, not the script's tool names).
+pub fn scripted(jarvis: &vibe_jarvis::app::Jarvis, words: &str, script: &str) -> String {
+    static N: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let n = N.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+    std::fs::write(fake_state(jarvis).join(format!("script-{n}")), script).unwrap();
+    format!("{words} || script {n}")
+}
+
+/// [`brain_tool`] where the user's words ("what's new") don't ask for it:
+/// the brain calls the tool on its own.
+pub async fn brain_tool_unasked(
+    jarvis: &vibe_jarvis::app::Jarvis,
+    name: &str,
+    args: serde_json::Value,
+) -> (String, bool) {
+    let q = scripted(jarvis, "what's new", &format!("tool {name} {args}"));
+    let (text, is_error) = jarvis.ask(&q).await;
+    assert!(!is_error, "{name}: {text}");
+    if let Some(t) = text.strip_prefix(&format!("{name} said (error): ")) {
+        return (t.to_string(), true);
+    }
+    match text.strip_prefix(&format!("{name} said: ")) {
+        Some(t) => (t.to_string(), false),
+        None => panic!("{name}: {text}"),
+    }
+}
+
+/// The action lines of `jarvis`'s debug log.
+pub fn action_log(jarvis: &vibe_jarvis::app::Jarvis) -> Vec<String> {
+    jarvis
+        .hub
+        .panel()
+        .debug
+        .into_iter()
+        .filter(|d| d.kind == vibe_client::jarvis::DebugKind::Action)
+        .map(|d| d.text)
+        .collect()
 }
 
 /// A host spec for a local daemon at `state`.

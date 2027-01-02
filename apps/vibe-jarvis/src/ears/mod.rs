@@ -629,18 +629,18 @@ impl Jarvis {
     }
 
     /// The user's words didn't go to the brain: the gate hears them, and
-    /// they answer no read-back ("do it" has to be the words after it).
+    /// they authorize nothing and answer no confirm question.
     fn swallowed(&self, text: &str) {
         self.gate.heard(text);
         self.gate.spend();
     }
 
     /// Something the user still has to answer: he asked a question, a
-    /// risky action waits for "do it", or a yes is pending (a Fable offer,
+    /// risky action waits for its confirm question's yes, or a yes is pending (a Fable offer,
     /// a retry). `None`: nothing.
     fn pending_question(&self) -> Option<&'static str> {
         if self.gate.latest_hold().is_some() {
-            return Some("a \"do it\" is pending");
+            return Some("a confirm question is pending");
         }
         if self.jobs.pending().is_some() {
             return Some("a yes is pending");
@@ -742,8 +742,8 @@ impl Jarvis {
                 self.hub.debug(
                     DebugKind::Action,
                     &format!(
-                        "the conversation went quiet: dropped {dropped} read-back(s) waiting for \
-                         \"do it\""
+                        "the conversation went quiet: dropped {dropped} question(s) waiting for \
+                         a yes"
                     ),
                     "",
                 );
@@ -829,7 +829,7 @@ impl Jarvis {
                 if dropped > 0 {
                     self.hub.debug(
                         DebugKind::Action,
-                        &format!("dismissed: dropped {dropped} read-back(s) waiting for \"do it\""),
+                        &format!("dismissed: dropped {dropped} question(s) waiting for a yes"),
                         text,
                     );
                 }

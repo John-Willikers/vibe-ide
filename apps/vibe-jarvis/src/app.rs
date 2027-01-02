@@ -55,6 +55,8 @@ pub struct Config {
     /// The PC's windows, for `list_windows` / `window`
     /// ([`crate::desktop::system`]: Win32 on Windows, refused elsewhere).
     pub windows: Arc<dyn crate::desktop::WindowBackend>,
+    /// How the authorizer's Haiku check runs ([`crate::authorize`]).
+    pub authorize: crate::authorize::HaikuConfig,
 }
 
 /// How long a tool call may hold the brain's turn before it goes on in
@@ -108,6 +110,7 @@ impl Config {
             acks: true,
             background_after: BACKGROUND_AFTER,
             windows: crate::desktop::system(),
+            authorize: crate::authorize::HaikuConfig::new(default_work_dir().join("authorize")),
         }
     }
 }
@@ -122,7 +125,7 @@ pub struct Jarvis {
     pub gists: Arc<crate::gists::GistStore>,
     /// The voice (when [`Config::voice`] is set).
     pub voice: Option<Arc<VoiceSpeaker>>,
-    /// Risky actions waiting for "do it", and what the user last said.
+    /// Risky actions waiting for the user's yes, and the user's words.
     pub gate: crate::gate::Gate,
     /// The Plan thread the user is talking to ("let's plan out X").
     pub plans: Arc<crate::plan::PlanDesk>,
@@ -136,6 +139,8 @@ pub struct Jarvis {
     pub presence: crate::presence::Presence,
     /// Tool calls carrying on in the background.
     pub background: Arc<crate::background::Background>,
+    /// The authorizer's Haiku check (who asked for a risky action?).
+    pub haiku: crate::authorize::Haiku,
     /// The user's turn being said as it's written (words added to it
     /// re-arm it).
     stream: std::sync::Mutex<Vec<Arc<crate::reply::Streamed>>>,
@@ -225,7 +230,15 @@ impl Jarvis {
         };
         let gists = Arc::new(crate::gists::GistStore::open(cfg.gists_dir.clone()));
         let cfg_ears = cfg.ears.clone().map(crate::ears::Ears::new);
+        let haiku = {
+            let brain = Arc::clone(&brain);
+            crate::authorize::Haiku {
+                cfg: cfg.authorize.clone(),
+                claude: Arc::new(move || brain.claude()),
+            }
+        };
         let jarvis = Arc::new(Self {
+            haiku,
             cfg,
             hub,
             pool,
@@ -543,8 +556,9 @@ impl Jarvis {
     }
 
     async fn answer_turn(&self, text: &str, heard: std::time::Instant) -> Turn {
-        // Before anything: the gate hears every line, typed or spoken (a
-        // "do it" confirms the read-back the brain then confirms).
+        // Before anything: the gate hears every line, typed or spoken
+        // (they're the user's words a risky action is weighed against, and
+        // a yes confirms the question the brain then confirms).
         self.gate.heard(text);
         // "Not right now" / "what you got?" about what he brought up.
         if let Some(reply) = self.on_hold_phrase(text) {
@@ -570,19 +584,23 @@ impl Jarvis {
             return Turn::said(&reply);
         }
         // "Think hard on this" / "bring out Fable": the user picked the
-        // tier; the brain isn't asked (Fable is still only offered).
+        // tier; the brain isn't asked (and Fable starts: they asked).
         if let Some(o) = crate::escalate::override_of(text) {
             self.gate.spend();
-            let reply = self.escalate_override(o);
+            let reply = self.escalate_override(o, text);
             self.hub.jarvis_said(&reply);
             return Turn::said(&reply);
         }
         // A turn of the user's is running: these words go into it, no
-        // waiting (the gate heard them above, so a "do it" among them is
-        // weighed like any words of theirs: after the read-back only).
+        // waiting (the gate heard them above: they count as that turn's
+        // words, and a yes among them confirms only a question asked
+        // before that turn).
         if self.brain.inject(text) {
             return self.added(text, heard);
         }
+        // A turn of its own: what authorizes a risky action in it starts
+        // with these words.
+        self.gate.new_turn();
         self.jobs.take_turn_lines();
         // Before the brain is asked: the ack, at once.
         self.hub.time_line(heard, true);
@@ -611,6 +629,13 @@ impl Jarvis {
         // What an escalation made during the turn has to say, whatever
         // the brain's own words (spoken too: "Let me chew on that").
         let lines = self.jobs.take_turn_lines();
+        // Asked something back ("which one?"): the next line finishes this
+        // request.
+        self.gate.answered(
+            answer.as_ref().is_ok_and(|r| {
+                r.text.trim_end().ends_with('?') || r.spoken.trim_end().ends_with('?')
+            }),
+        );
         match answer {
             Ok(reply) => {
                 // The brain's pick among what find_work matched.
@@ -740,7 +765,7 @@ impl Jarvis {
 
     /// An override phrase: escalate its request (or, with just the
     /// phrase, the question before) to the tier asked for.
-    fn escalate_override(&self, o: crate::escalate::Override) -> String {
+    fn escalate_override(&self, o: crate::escalate::Override, line: &str) -> String {
         let request = if o.request.is_empty() {
             // The newest user line is this one; "this" is the one before.
             self.hub
@@ -770,11 +795,26 @@ impl Jarvis {
             );
         };
         self.jobs.take_turn_lines();
-        let said = self.jobs.escalate(crate::escalate::EscalateArgs {
-            request,
-            tier: o.tier,
-            reason: format!("the user said \"{}\"", o.phrase),
-        });
+        if o.tier == crate::escalate::Tier::Fable {
+            // "Bring out Fable": the user asked for it, no "want it?".
+            self.hub.debug(
+                DebugKind::Action,
+                &format!(
+                    "escalate (fable): authorized by: '{}' (rule: the user's own \"{}\")",
+                    crate::hub::clip(line.trim(), 200),
+                    o.phrase
+                ),
+                &request,
+            );
+        }
+        let said = self.jobs.escalate(
+            crate::escalate::EscalateArgs {
+                request,
+                tier: o.tier,
+                reason: format!("the user said \"{}\"", o.phrase),
+            },
+            true,
+        );
         let lines = self.jobs.take_turn_lines();
         if lines.is_empty() {
             said
@@ -912,13 +952,24 @@ impl Jarvis {
         };
         self.hub.debug(DebugKind::ToolCall, name, &input);
         let result = if name == crate::escalate::ESCALATE {
-            crate::escalate::parse_args(args).map(|a| self.jobs.escalate(a))
+            match crate::escalate::parse_args(args) {
+                Ok(a) => {
+                    let asked = a.tier == crate::escalate::Tier::Fable && self.fable_asked(&a);
+                    Ok(self.jobs.escalate(a, asked))
+                }
+                Err(e) => Err(e),
+            }
         } else if let Some(r) = crate::work::call(&self.pool, &self.gists, name, args).await {
             r.map(|(text, found)| {
                 if let Some((matches, verdict)) = found {
                     let query = args.get("query").and_then(|q| q.as_str()).unwrap_or("");
                     let (line, detail) = crate::work::log_lines(query, &matches, verdict);
                     self.hub.debug(DebugKind::Gist, &line, &detail);
+                    if verdict == crate::work::Verdict::One
+                        && let Some(m) = matches.first()
+                    {
+                        self.found_work(query, &m.card.host, &m.card.session_id);
+                    }
                 }
                 crate::hub::clip(&text, crate::tools::MAX_RESULT)
             })
@@ -963,7 +1014,88 @@ impl Jarvis {
             &format!("{name}{}", if is_error { " (error)" } else { "" }),
             &text,
         );
+        // The session this turn looked at (or acted on): what "it" means
+        // from the next turn on. A held action's target isn't discussed:
+        // it was the brain's pick, and the question is still open.
+        if !is_error
+            && !text.starts_with("NOT DONE YET")
+            && self.brain.in_user_turn()
+            && let Some(q) = args.get("session").and_then(|v| v.as_str())
+            && let Ok((slot, s)) = crate::actions::one_session(&self.pool, q)
+        {
+            self.gate
+                .touched(&crate::authorize::session_key(&slot.spec.key, &s.id));
+        }
         (text, is_error)
+    }
+
+    /// `find_work(query)` found one clear match, session `session` on
+    /// `host`: discussed now when the query is the user's own words this
+    /// turn ("how's the Dale work? merge it if it's done"), else from the
+    /// next turn on.
+    fn found_work(&self, query: &str, host: &str, session: &str) {
+        if !self.brain.in_user_turn() {
+            return;
+        }
+        let key = crate::authorize::session_key(host, session);
+        let said = self.gate.said();
+        let user: Vec<String> = said
+            .lines
+            .iter()
+            .flat_map(|l| crate::authorize::names_of(&[&l.text]))
+            .collect();
+        if crate::authorize::score(&user, &crate::authorize::names_of(&[query])) > 0 {
+            self.gate.discussed(&key);
+        } else {
+            self.gate.touched(&key);
+        }
+    }
+
+    /// The brain asks for a Fable job: did the user's own words this turn
+    /// ask for Fable? (Else it's only offered: "Want it?".)
+    fn fable_asked(&self, a: &crate::escalate::EscalateArgs) -> bool {
+        let readback = format!(
+            "Start a Fable job (the biggest model, slow and costly) on: {}",
+            crate::hub::clip(a.request.trim(), 300)
+        );
+        if !self.brain.in_user_turn() {
+            self.hub.debug(
+                DebugKind::Action,
+                "escalate (fable): asked: not the user's turn (offered)",
+                &readback,
+            );
+            return false;
+        }
+        let action = crate::authorize::Action {
+            tool: crate::escalate::ESCALATE.into(),
+            family: crate::authorize::Family::Fable,
+            target: crate::authorize::Target::None,
+            readback: readback.clone(),
+        };
+        // The rule only: Fable is asked for by name ("have Fable look at
+        // it"); the offer is the cheap way to find out otherwise.
+        let said = self.gate.said();
+        match crate::authorize::rule(&said, &action, &[]) {
+            crate::authorize::Rule::Yes(by) => {
+                self.hub.debug(
+                    DebugKind::Action,
+                    &format!(
+                        "escalate (fable): authorized by: '{}' (rule: {by})",
+                        crate::hub::clip(&said.quoted(), 200)
+                    ),
+                    &readback,
+                );
+                true
+            }
+            crate::authorize::Rule::No(why) | crate::authorize::Rule::Unsure(why) => {
+                self.hub.debug(
+                    DebugKind::Action,
+                    &format!("escalate (fable): asked: {why} (offered)"),
+                    &readback,
+                );
+                false
+            }
+        }
     }
 
     /// What the write tools act with.
@@ -975,6 +1107,8 @@ impl Jarvis {
             gui: self.cfg.gui.as_deref(),
             plans: &self.plans,
             windows: &self.cfg.windows,
+            gists: &self.gists,
+            haiku: &self.haiku,
         }
     }
 

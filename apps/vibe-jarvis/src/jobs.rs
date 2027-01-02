@@ -24,6 +24,8 @@ use crate::hub::{Hub, clip};
 pub const CHEW: &str = "Let me chew on that, boss.";
 /// What Jarvis asks when he offers Fable.
 pub const FABLE_ASK: &str = "That's a Fable-size job, boss. Want it?";
+/// What Jarvis says when the user asked for Fable and it starts.
+pub const FABLE_ON: &str = "Fable's on it, boss. I'll tell you when it's done.";
 
 /// A job's whole system prompt.
 pub const JOB_PROMPT: &str = "\
@@ -250,9 +252,22 @@ impl Jobs {
     }
 
     /// The `escalate` tool: the brain hands over a hard request. Its
-    /// result tells the brain what happened and what to say.
-    pub fn escalate(self: &Arc<Self>, args: EscalateArgs) -> String {
+    /// result tells the brain what happened and what to say. A Fable job
+    /// is only offered, unless `asked`: the user's own words asked for
+    /// Fable ([`crate::authorize`]), and it starts at once.
+    pub fn escalate(self: &Arc<Self>, args: EscalateArgs, asked: bool) -> String {
         match args.tier {
+            Tier::Fable if asked => {
+                let job = self.add(Tier::Fable, &args.request, &args.reason);
+                self.start(&job.id);
+                self.turn_line(FABLE_ON);
+                format!(
+                    "Started job {} on Fable ({}): the user asked for Fable. Tell the user: \
+                     \"{FABLE_ON}\" and nothing more about it: the job's gist comes back to you \
+                     in a <job-result> when it's done.",
+                    job.id, job.model
+                )
+            }
             Tier::Opus => {
                 let job = self.add(Tier::Opus, &args.request, &args.reason);
                 self.start(&job.id);
@@ -331,8 +346,10 @@ impl Jobs {
     /// lets the question lapse (a later "yes" can't start it) and goes to
     /// the brain (`None`).
     ///
-    /// This is the Fable gate: nothing else starts a Fable job, and every
-    /// retry comes through here too.
+    /// This is the Fable gate: a Fable job Jarvis offered himself starts
+    /// only here (one the user asked for in so many words starts at once,
+    /// [`Jobs::escalate`]), and every retry he offers comes through here
+    /// too.
     pub fn answer(self: &Arc<Self>, text: &str) -> Option<String> {
         let p = self.lock().pending.take()?;
         if p.at.elapsed() > OFFER_TTL {
@@ -340,7 +357,9 @@ impl Jobs {
             return None;
         }
         let job = self.get(&p.job)?;
-        if crate::escalate::is_yes(text) {
+        // "Try again" answers "want me to try again?" too.
+        let retry = p.ask == Ask::Retry && crate::authorize::is_retry(text) && !text.contains('?');
+        if crate::escalate::is_yes(text) || retry {
             self.hub.debug(
                 DebugKind::Brain,
                 &format!("job {}: yes heard", job.id),

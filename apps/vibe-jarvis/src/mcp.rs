@@ -104,7 +104,7 @@ impl Server {
                             "title": "Jarvis (Vibe IDE)",
                             "version": env!("CARGO_PKG_VERSION"),
                         },
-                        "instructions": "Tools over the user's Vibe IDE hosts: read hosts, projects, sessions, a session's last answer, a host's load; start, stop and answer sessions; risky actions (end, discard, merge) wait for the user's \"do it\" and confirm.",
+                        "instructions": "Tools over the user's Vibe IDE hosts: read hosts, projects, sessions, a session's last answer, a host's load; start, stop and answer sessions; risky actions (end, discard, merge) run when the user asked for them, else they wait for the user's yes and confirm.",
                     }),
                 )
             }
