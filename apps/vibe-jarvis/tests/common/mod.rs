@@ -279,6 +279,25 @@ pub async fn pipe_tool(endpoint: &Path, name: &str, args: serde_json::Value) -> 
     }
 }
 
+/// Call tool `name` the way the brain does in a user's turn: the fake
+/// claude asked "tool NAME {args}" (write tools only run in such a turn).
+/// Its text, and whether it was an error.
+pub async fn brain_tool(
+    jarvis: &vibe_jarvis::app::Jarvis,
+    name: &str,
+    args: serde_json::Value,
+) -> (String, bool) {
+    let (text, is_error) = jarvis.ask(&format!("tool {name} {args}")).await;
+    assert!(!is_error, "{name}: {text}");
+    if let Some(t) = text.strip_prefix(&format!("{name} said (error): ")) {
+        return (t.to_string(), true);
+    }
+    match text.strip_prefix(&format!("{name} said: ")) {
+        Some(t) => (t.to_string(), false),
+        None => panic!("{name}: {text}"),
+    }
+}
+
 /// Wait until `cond` holds (polling), or panic with `what`.
 pub async fn wait_for(what: &str, mut cond: impl FnMut() -> bool) {
     let start = Instant::now();
@@ -288,4 +307,81 @@ pub async fn wait_for(what: &str, mut cond: impl FnMut() -> bool) {
         }
         tokio::time::sleep(Duration::from_millis(50)).await;
     }
+}
+
+/// A fake chat agent for the daemon's sessions: answers every message
+/// with "All 3 tests pass." in stream-json (console: `cat`).
+pub const ECHO_AGENT: &str = r#"#!/bin/sh
+case " $* " in
+  *" -p "*) ;;
+  *) exec cat ;;
+esac
+n=0
+while IFS= read -r line; do
+  case "$line" in *'"control_request"'*)
+    echo '{"type":"control_response","response":{"subtype":"success"}}'; continue ;;
+  esac
+  n=$((n+1)); id="msg_$n"
+  echo '{"type":"system","subtype":"init","model":"fake-model","session_id":"s"}'
+  echo '{"type":"stream_event","event":{"type":"message_start","message":{"id":"'$id'","model":"fake-model"}},"parent_tool_use_id":null}'
+  echo '{"type":"stream_event","event":{"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"All 3 tests pass."}},"parent_tool_use_id":null}'
+  echo '{"type":"assistant","message":{"id":"'$id'","model":"fake-model","content":[{"type":"text","text":"All 3 tests pass."}]},"parent_tool_use_id":null}'
+  echo '{"type":"stream_event","event":{"type":"message_stop"},"parent_tool_use_id":null}'
+  echo '{"type":"result","subtype":"success","is_error":false,"duration_ms":5,"num_turns":1,"result":"All 3 tests pass.","usage":{"input_tokens":1,"output_tokens":1}}'
+done
+"#;
+
+/// A daemon state dir under `tmp` whose default agent is [`ECHO_AGENT`].
+#[cfg(unix)]
+pub fn daemon_with_echo_agent(tmp: &Path) -> PathBuf {
+    let (state, projects) = daemon_dirs(tmp);
+    let agent = tmp.join("fake-agent");
+    std::fs::write(&agent, ECHO_AGENT).unwrap();
+    use std::os::unix::fs::PermissionsExt;
+    std::fs::set_permissions(&agent, std::fs::Permissions::from_mode(0o755)).unwrap();
+    std::fs::write(
+        state.join("config.toml"),
+        format!(
+            r#"projects_root = "{root}"
+default_agent = "fake"
+auto_title = false
+tool_summaries = false
+trust_projects = false
+
+[agents.fake]
+command = "{agent}"
+args = ["--session-id", "{{session_id}}"]
+resume_args = ["--resume", "{{session_id}}"]
+hooks = "claude"
+session_prompt = true
+"#,
+            root = projects.display(),
+            agent = agent.display(),
+        ),
+    )
+    .unwrap();
+    state
+}
+
+/// Start the whole app with `cfg` and a recording UI.
+pub async fn start_app(
+    cfg: vibe_jarvis::app::Config,
+) -> (Arc<vibe_jarvis::app::Jarvis>, Arc<RecordingUi>) {
+    let ui = Arc::new(RecordingUi::default());
+    let jarvis = vibe_jarvis::app::Jarvis::start(cfg, ui.clone())
+        .await
+        .unwrap();
+    (jarvis, ui)
+}
+
+/// Wait until every host of `jarvis` is connected.
+pub async fn all_up(jarvis: &vibe_jarvis::app::Jarvis) {
+    wait_for("the hosts up", || {
+        let s = jarvis.hub.status();
+        !s.hosts.is_empty()
+            && s.hosts
+                .iter()
+                .all(|h| h.state == vibe_client::jarvis::HostState::Up)
+    })
+    .await;
 }

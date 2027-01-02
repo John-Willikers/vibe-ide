@@ -25,7 +25,7 @@ pub struct Config {
     pub exe: PathBuf,
     /// The local `vibed` (for "This computer").
     pub vibed: PathBuf,
-    /// The GUI, started by "Open panel" when none runs.
+    /// The GUI, started by "Open panel" and `open_gui` when none runs.
     pub gui: Option<PathBuf>,
     /// Which hosts to watch.
     pub hosts: HostSource,
@@ -106,6 +106,10 @@ pub struct Jarvis {
     pub gists: Arc<crate::gists::GistStore>,
     /// The voice (when [`Config::voice`] is set).
     pub voice: Option<Arc<VoiceSpeaker>>,
+    /// Risky actions waiting for "do it", and what the user last said.
+    pub gate: crate::gate::Gate,
+    /// The Plan thread the user is talking to ("let's plan out X").
+    pub plans: Arc<crate::plan::PlanDesk>,
     /// Background Opus / Fable jobs.
     pub jobs: Arc<crate::jobs::Jobs>,
     /// The ears (when [`Config::ears`] is set).
@@ -158,9 +162,12 @@ impl Jarvis {
             let a = Arc::clone(&announcer);
             hub.set_speak_up(Arc::new(move |item| a.push(item)));
         }
+        let plans = Arc::new(crate::plan::PlanDesk::default());
         let context: crate::brain::ContextFn = {
             let pool = Arc::clone(&pool);
             let hub = Arc::clone(&hub);
+            let announcer = Arc::clone(&announcer);
+            let plans = Arc::clone(&plans);
             Arc::new(move || {
                 let status = hub.status();
                 let text = crate::context::render(
@@ -168,7 +175,11 @@ impl Jarvis {
                     &status.held,
                     &crate::context::now_text(),
                 );
-                crate::jobs::with_jobs(text, &status.jobs)
+                let text = crate::jobs::with_jobs(text, &status.jobs);
+                // What he just brought up: "yeah, allow it" answers it.
+                let text = crate::context::with_section(text, &announcer.context_section());
+                // The Plan thread follow-ups go to.
+                crate::context::with_section(text, &plans.context_section())
             })
         };
         let brain = Brain::new(cfg.brain.clone(), Arc::clone(&hub), Arc::clone(&context));
@@ -196,6 +207,8 @@ impl Jarvis {
             brain,
             gists,
             voice,
+            gate: crate::gate::Gate::default(),
+            plans,
             jobs,
             ears: cfg_ears,
             announcer,
@@ -452,38 +465,63 @@ impl Jarvis {
 
     /// A spoken question (the ears heard it): like [`ask`](Self::ask).
     pub async fn ask_heard(&self, text: &str) -> (String, bool) {
+        let t = self.converse(text).await;
+        (t.text, t.is_error)
+    }
+
+    /// A spoken question in a conversation: the answer, and whether the
+    /// brain said the conversation is done ([`crate::ears::conversation::END`]).
+    pub async fn converse(&self, text: &str) -> Turn {
         self.hub.user_spoke(text);
-        self.answer(text).await
+        self.answer_turn(text).await
     }
 
     /// The user's `text` (already in the conversation): the answer.
     async fn answer(&self, text: &str) -> (String, bool) {
+        let t = self.answer_turn(text).await;
+        (t.text, t.is_error)
+    }
+
+    async fn answer_turn(&self, text: &str) -> Turn {
+        // Before anything: the gate hears every line, typed or spoken (a
+        // "do it" confirms the read-back the brain then confirms).
+        self.gate.heard(text);
         // "Not right now" / "what you got?" about what he brought up.
         if let Some(reply) = self.on_hold_phrase(text) {
+            // Those words were about the announcer: they confirm nothing.
+            self.gate.spend();
             if reply.is_empty() {
-                return ("Here's what I held, boss.".into(), false);
+                return Turn::said("Here's what I held, boss.");
             }
             self.hub.jarvis_said(&reply);
-            return (reply, false);
+            return Turn::said(&reply);
         }
         // The answer to "want it?" (a Fable offer, a retry): the app's
-        // own gate, the brain isn't asked.
-        if let Some(reply) = self.jobs.answer(text) {
+        // own gate, the brain isn't asked. Unless a risky action was
+        // read back after that offer: the answer is about that one.
+        let readback_newer = match (self.gate.latest_hold(), self.jobs.offer_at()) {
+            (Some(hold), Some(offer)) => hold > offer,
+            _ => false,
+        };
+        if !readback_newer && let Some(reply) = self.jobs.answer(text) {
+            // Those words answered the offer: they confirm nothing else.
+            self.gate.spend();
             self.hub.jarvis_said(&reply);
-            return (reply, false);
+            return Turn::said(&reply);
         }
         // "Think hard on this" / "bring out Fable": the user picked the
         // tier; the brain isn't asked (Fable is still only offered).
         if let Some(o) = crate::escalate::override_of(text) {
+            self.gate.spend();
             let reply = self.escalate_override(o);
             self.hub.jarvis_said(&reply);
-            return (reply, false);
+            return Turn::said(&reply);
         }
         self.jobs.take_turn_lines();
         let style = crate::style::Style::detect(text);
         self.hub
             .debug(DebugKind::Brain, &format!("style: {}", style.label()), "");
-        let answer = self.brain.ask_styled(text, style).await;
+        let answer = self.brain.ask_user(text, style).await;
         // What an escalation made during the turn has to say, whatever
         // the brain's own words (spoken too: "Let me chew on that").
         let lines = self.jobs.take_turn_lines();
@@ -508,17 +546,25 @@ impl Jarvis {
                 if reply.text.is_empty() && lines.is_empty() {
                     let text = "I came up blank on that one, boss.".to_string();
                     self.hub.jarvis_said(&text);
-                    return (text, false);
+                    return Turn::said(&text);
                 }
                 let full = crate::jobs::with_lines(&reply.text, &lines);
                 let spoken = crate::jobs::with_lines(&reply.spoken, &lines);
                 self.hub.jarvis_answered(&full, &spoken);
-                (full, false)
+                Turn {
+                    text: full,
+                    is_error: false,
+                    end: reply.end,
+                }
             }
             Err(msg) => {
                 let msg = crate::jobs::with_lines(&msg, &lines);
                 self.hub.jarvis_said(&msg);
-                (msg, true)
+                Turn {
+                    text: msg,
+                    is_error: true,
+                    end: false,
+                }
             }
         }
     }
@@ -588,6 +634,19 @@ impl Jarvis {
                 }
                 crate::hub::clip(&text, crate::tools::MAX_RESULT)
             })
+        } else if crate::actions::is_action(name) {
+            crate::actions::call(&self.hands(), self.brain.in_user_turn(), name, args)
+                .await
+                .map(|t| crate::hub::clip(&t, crate::tools::MAX_RESULT))
+        } else if crate::plan::is_plan_tool(name) {
+            // Plan mode's read-only tools.
+            crate::plan::run(&self.pool, &self.plans, name, args)
+                .await
+                .map(|t| crate::hub::clip(&t, crate::tools::MAX_RESULT))
+        } else if crate::dispatch::is_dispatch_tool(name) {
+            crate::dispatch::run(&self.pool, name, args)
+                .await
+                .map(|t| crate::hub::clip(&t, crate::tools::MAX_RESULT))
         } else {
             crate::tools::call(&self.pool, name, args).await
         };
@@ -601,6 +660,17 @@ impl Jarvis {
             &text,
         );
         (text, is_error)
+    }
+
+    /// What the write tools act with.
+    pub fn hands(&self) -> crate::actions::Hands<'_> {
+        crate::actions::Hands {
+            pool: &self.pool,
+            gate: &self.gate,
+            hub: &self.hub,
+            gui: self.cfg.gui.as_deref(),
+            plans: &self.plans,
+        }
     }
 
     /// "Open panel": the GUIs watching show it; with none, start the GUI
@@ -739,5 +809,23 @@ pub fn first_run(exe: &std::path::Path) {
     s.autostart_set_up = true;
     if let Err(e) = s.save_to(&path) {
         log::warn!("saving {}: {e}", path.display());
+    }
+}
+
+/// A spoken question's answer ([`Jarvis::converse`]).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Turn {
+    pub text: String,
+    pub is_error: bool,
+    /// The brain said the conversation is done.
+    pub end: bool,
+}
+
+impl Turn {
+    fn said(text: &str) -> Self {
+        Self {
+            text: text.to_string(),
+            ..Self::default()
+        }
     }
 }

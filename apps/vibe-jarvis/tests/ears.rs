@@ -83,11 +83,23 @@ async fn both_wake_phrases_are_spotted() {
         return;
     }
     let r = rig().await;
+    // Each wake opens a conversation (where the next line needs no wake
+    // word): closed in between, so the second is heard as a wake.
+    let close = |r: &Rig| {
+        r.jarvis
+            .close_conversation(vibe_jarvis::ears::conversation::Close::Dismissed)
+    };
     r.mic.say("me-hey-running");
     r.wait_log("wake word: \"hey Jarvis\"").await;
+    r.wait_log("conversation opened").await;
+    r.wait_idle().await;
+    close(&r);
     r.mic.say("me-yo-running");
     r.wait_log("wake word: \"yo Jarvis\"").await;
     r.wait_idle().await;
+    r.wait("a conversation", || r.jarvis.in_conversation())
+        .await;
+    close(&r);
     // Talk without the wake word: nothing.
     let before = r.ears_log().len();
     r.mic.say("enroll-2");
@@ -280,41 +292,53 @@ async fn a_mumble_gets_say_again() {
 
 #[tokio::test]
 #[ignore = "downloads the ears' models (~115 MB) once: run with --ignored"]
-async fn after_a_question_he_listens_for_the_answer_without_the_wake_word() {
+async fn after_a_wake_he_keeps_listening_without_the_wake_word_till_it_goes_quiet() {
     if !engines_here() {
         return;
     }
     let r = rig().await;
-    // A mumble: "Say again?", and the window opens.
+    let answers = |r: &Rig| {
+        r.conv()
+            .iter()
+            .filter(|(w, t)| *w == Who::Jarvis && t.contains("You asked: Yeah do that"))
+            .count()
+    };
+    // A mumble: "Say again?", and the conversation is open.
     r.mic.say("me-hey-mumble");
     r.wait_said(Who::Jarvis, "Say again?").await;
-    r.wait_log("follow-up: listening 8 s").await;
-    assert!(r.jarvis.hub.status().ears.follow_up);
+    r.wait_log("conversation opened").await;
+    r.wait_log("conversation: listening (closes after 20 s")
+        .await;
+    assert!(r.jarvis.in_conversation());
     r.wait_idle().await;
-    // The answer, no wake word.
+    // The answer, no wake word; and again: still no wake word needed.
     r.mic.say("me-yeah");
-    r.wait_log("follow-up: hearing an answer").await;
-    r.wait_said(Who::Jarvis, "You asked: Yeah do that").await;
+    r.wait_log("conversation: hearing you").await;
+    r.wait("an answer", || answers(&r) == 1).await;
+    r.wait_idle().await;
+    r.mic.say("me-yeah");
+    r.wait("a second answer", || answers(&r) == 2).await;
     assert!(
         r.ears_log()
             .iter()
-            .any(|l| l.contains("in the follow-up window")),
+            .any(|l| l.contains("in the conversation")),
         "{:#?}",
         r.ears_log()
     );
-    assert!(!r.jarvis.hub.status().ears.follow_up);
-    // His answer asked nothing: no window; talk without the wake word is
-    // not heard.
-    r.wait_idle().await;
+    // 20 s without a word (5 s here): closed; talk without the wake word
+    // is not heard any more.
+    r.wait_log("conversation closed: idle").await;
+    assert!(!r.jarvis.in_conversation());
     let before = r.conv().len();
     r.mic.say("me-yeah");
     r.wait_idle().await;
     tokio::time::sleep(Duration::from_millis(500)).await;
     assert_eq!(r.conv().len(), before, "{:#?}", r.conv());
-    // A bare wake: "Yes, boss?", and the window closes when nobody answers.
+    // A bare wake: "Yes, boss?", a conversation again.
     r.mic.say("me-hey");
     r.wait_said(Who::Jarvis, "Yes, boss?").await;
-    r.wait_log("follow-up: nobody answered").await;
+    r.wait("a conversation", || r.jarvis.in_conversation())
+        .await;
 }
 
 #[tokio::test]

@@ -58,6 +58,9 @@ enum Incoming {
 pub enum JarvisEvent {
     /// Jarvis asks for the panel (the tray's "Open panel").
     Show,
+    /// Jarvis asks to open a project (switching hosts if needed), instead
+    /// of starting a second GUI.
+    Open(vibe_client::jarvis::OpenProject),
 }
 
 pub struct JarvisCenter {
@@ -266,6 +269,10 @@ impl JarvisCenter {
                 return;
             }
             Incoming::Event(ev) => {
+                if let Event::Open(req) = &ev {
+                    cx.emit(JarvisEvent::Open(req.clone()));
+                    return;
+                }
                 let said = matches!(ev, Event::Said(_) | Event::Panel(_));
                 let applied = logic::apply(&mut self.state, ev);
                 if said {
@@ -1469,6 +1476,7 @@ fn render_debug(state: &PanelState, cx: &App) -> AnyElement {
     for (ix, d) in state.debug.iter().enumerate().rev() {
         let tag_color = match d.kind {
             DebugKind::ToolCall | DebugKind::ToolResult => theme.primary,
+            DebugKind::Action => theme.danger,
             DebugKind::Heard | DebugKind::Gist | DebugKind::Ears => theme.success,
             DebugKind::Brain | DebugKind::Voice => theme.warning,
             DebugKind::Event | DebugKind::Host => theme.muted_foreground,

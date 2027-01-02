@@ -5,6 +5,7 @@ use vibe_client::jarvis::{
     BrainState, ConvEntry, DebugEntry, DebugKind, EarsState, EarsView, Event, Health, HostState,
     JobState, JobView, PanelState, Status, VoiceSettings, VoiceState, VoiceView, Who,
 };
+use vibe_proto::ProjectInfo;
 
 /// Lines kept (the app sends at most about this many on subscribe).
 pub const MAX_LINES: usize = 600;
@@ -73,6 +74,8 @@ pub fn apply(state: &mut Option<PanelState>, ev: Event) -> Applied {
         // also arrives as a `Said`).
         // Gist cards are kept by the hover cache, not the panel.
         Event::Answer { .. } | Event::ToolResult { .. } | Event::Gist { .. } => Applied::default(),
+        // Handled by the app (#210's launch-or-switch), not the panel.
+        Event::Open(_) => Applied::default(),
     }
 }
 
@@ -158,6 +161,10 @@ pub fn ears_text(e: &EarsView, now_ms: u64) -> String {
         EarsState::Starting => "Ears: starting…".to_string(),
         EarsState::Downloading if detail.is_empty() => "Ears: downloading the models…".into(),
         EarsState::Downloading => format!("Ears: {detail}"),
+        EarsState::Listening if e.conversation => {
+            "Ears: listening (conversation: no wake word needed)".to_string()
+        }
+        EarsState::Hearing if e.conversation => "Ears: hearing you… (conversation)".to_string(),
         EarsState::Listening if e.follow_up => "Ears: listening for your answer".to_string(),
         EarsState::Listening => "Ears: listening for \"hey Jarvis\"".to_string(),
         EarsState::Hearing => "Ears: hearing you…".to_string(),
@@ -327,6 +334,7 @@ pub fn debug_tag(kind: DebugKind) -> &'static str {
         DebugKind::Gist => "gist",
         DebugKind::Voice => "voice",
         DebugKind::Ears => "ears",
+        DebugKind::Action => "action",
     }
 }
 
@@ -470,6 +478,33 @@ pub fn last_said(p: &PanelState) -> Option<&ConvEntry> {
     p.conversation.last()
 }
 
+/// The project `q` names among `projects` (`--project`, Jarvis): its name
+/// or id (any case), else the only one containing it; else why not.
+pub fn pick_project<'a>(projects: &'a [ProjectInfo], q: &str) -> Result<&'a ProjectInfo, String> {
+    let q = q.trim().to_lowercase();
+    let exact: Vec<&ProjectInfo> = projects
+        .iter()
+        .filter(|p| p.name.to_lowercase() == q || p.id.to_lowercase() == q)
+        .collect();
+    let near: Vec<&ProjectInfo> = projects
+        .iter()
+        .filter(|p| p.name.to_lowercase().contains(&q) || p.id.to_lowercase().contains(&q))
+        .collect();
+    let pick = if exact.is_empty() { near } else { exact };
+    match pick.as_slice() {
+        [one] => Ok(one),
+        [] => Err(format!("No project called \"{q}\" on this host.")),
+        many => Err(format!(
+            "\"{q}\" matches {} projects: {}.",
+            many.len(),
+            many.iter()
+                .map(|p| p.name.as_str())
+                .collect::<Vec<_>>()
+                .join(", ")
+        )),
+    }
+}
+
 /// The debug lines of `kind`.
 pub fn debug_of(p: &PanelState, kind: DebugKind) -> impl Iterator<Item = &DebugEntry> {
     p.debug.iter().filter(move |d| d.kind == kind)
@@ -514,6 +549,39 @@ mod tests {
     }
 
     #[test]
+    fn projects_are_picked_by_name_or_id() {
+        let p = |id: &str, name: &str| ProjectInfo {
+            id: id.into(),
+            name: name.into(),
+            path: format!("/p/{id}"),
+            branch: None,
+            active_sessions: 0,
+            last_opened: None,
+            external: false,
+            default_agent: None,
+            share_transcripts: false,
+            storage: None,
+        };
+        let list = [
+            p("vibe-ide", "vibe-ide"),
+            p("aos-godot", "AOS-Godot"),
+            p("vibe-godot", "vibe-godot"),
+        ];
+        assert_eq!(pick_project(&list, "AOS-Godot").unwrap().id, "aos-godot");
+        assert_eq!(pick_project(&list, " aos-GODOT ").unwrap().id, "aos-godot");
+        assert_eq!(pick_project(&list, "ide").unwrap().id, "vibe-ide");
+        // An exact match wins over others containing it.
+        assert_eq!(pick_project(&list, "vibe-ide").unwrap().id, "vibe-ide");
+        let e = pick_project(&list, "godot").unwrap_err();
+        assert!(e.contains("matches 2 projects"), "{e}");
+        assert!(
+            pick_project(&list, "mars")
+                .unwrap_err()
+                .contains("No project")
+        );
+    }
+
+    #[test]
     fn lines_are_capped() {
         let mut s = Some(PanelState::default());
         for i in 0..MAX_LINES + 10 {
@@ -532,6 +600,11 @@ mod tests {
         assert_eq!(ears_text(&e, 0), "Ears: listening for \"hey Jarvis\"");
         e.follow_up = true;
         assert_eq!(ears_text(&e, 0), "Ears: listening for your answer");
+        e.conversation = true;
+        assert!(ears_text(&e, 0).starts_with("Ears: listening (conversation"));
+        e.state = EarsState::Hearing;
+        assert_eq!(ears_text(&e, 0), "Ears: hearing you… (conversation)");
+        e.conversation = false;
         e.state = EarsState::MicLost;
         e.detail = "the device was unplugged".into();
         assert_eq!(

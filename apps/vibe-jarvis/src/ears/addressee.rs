@@ -7,6 +7,11 @@
 //! front with nobody talking before it; "I told Jarvis..."; the hotkey);
 //! the rest go to a cheap one-off Haiku call ([`Check`]): one word back,
 //! TO_ME, ABOUT or UNCLEAR.
+//!
+//! In a conversation ([`super::conversation`]) the default flips: a line
+//! is for him unless it's clearly said to someone else ("hold on babe",
+//! "nah I was talking to Dale") or about him; the model only sees the
+//! lines the rules can't settle, with the last exchange.
 
 use std::path::Path;
 use std::process::Stdio;
@@ -25,6 +30,8 @@ pub enum Verdict {
     ToMe,
     /// About Jarvis, to someone else: ignore it.
     AboutMe,
+    /// Said to someone else ("hold on babe"): ignore it.
+    Others,
     /// Can't tell (or it makes no sense): "Say again?".
     Unclear,
 }
@@ -34,6 +41,7 @@ impl Verdict {
         match self {
             Self::ToMe => "to me",
             Self::AboutMe => "about me",
+            Self::Others => "to someone else",
             Self::Unclear => "unclear",
         }
     }
@@ -53,6 +61,52 @@ const ABOUT_AFTER: [&str; 16] = [
     "is", "was", "does", "did", "said", "says", "thinks", "keeps", "can't", "won't", "didn't",
     "doesn't", "isn't", "wasn't", "has", "had",
 ];
+
+/// What the user calls the people around them ("hold on babe").
+const OTHERS: [&str; 18] = [
+    "babe",
+    "baby",
+    "honey",
+    "hon",
+    "sweetie",
+    "sweetheart",
+    "darling",
+    "bro",
+    "bruh",
+    "dude",
+    "guys",
+    "mom",
+    "mum",
+    "dad",
+    "buddy",
+    "kiddo",
+    "y'all",
+    "yall",
+];
+
+/// Words in front of a call to someone else ("hold on babe", "nah bro").
+const LEAD_IN: [&str; 14] = [
+    "hold", "on", "wait", "hang", "nah", "no", "oh", "hey", "yo", "sorry", "one", "sec", "second",
+    "ok",
+];
+
+/// `w` is clearly said to someone else: someone else called by what the
+/// user calls them, at the front or the end ("babe, want pizza?", "hold on
+/// babe"), or "I was talking to Dale".
+pub fn to_someone_else(w: &[String]) -> bool {
+    let front = w
+        .iter()
+        .find(|x| !LEAD_IN.contains(&x.as_str()))
+        .is_some_and(|x| OTHERS.contains(&x.as_str()));
+    let end = w.last().is_some_and(|x| OTHERS.contains(&x.as_str()));
+    let talking_to = w.windows(3).any(|t| {
+        matches!(t[0].as_str(), "talking" | "speaking" | "talkin")
+            && matches!(t[1].as_str(), "to" | "with")
+            && !matches!(t[2].as_str(), "you" | "ya" | "me")
+            && !is_jarvis(&t[2])
+    });
+    front || end || talking_to
+}
 
 /// What the rules say about `text` (the transcript with any wake phrase
 /// taken off; `vocative`: there was one in front), or `None` when the
@@ -84,6 +138,18 @@ pub fn rules(text: &str, vocative: bool, trigger: Trigger, speech_before: bool) 
     match trigger {
         // The user's own hand on the hotkey.
         Trigger::Hotkey => Some(Verdict::ToMe),
+        // In a conversation: for him, unless it's clearly for someone else.
+        Trigger::Conversation if to_someone_else(&w) => Some(Verdict::Others),
+        // "Jarvis is this AI thing I built" or "Jarvis, is the build done?"
+        // (no punctuation from the recognizer): the model decides, with
+        // the last exchange.
+        Trigger::Conversation
+            if vocative && w.first().is_some_and(|a| ABOUT_AFTER.contains(&a.as_str())) =>
+        {
+            None
+        }
+        Trigger::Conversation => Some(Verdict::ToMe),
+        Trigger::FollowUp if to_someone_else(&w) => Some(Verdict::Others),
         // An answer to what he asked: a plain yes or no is for him; the
         // rest (it may be said to someone else) goes to the model.
         Trigger::FollowUp if crate::escalate::is_yes(text) || crate::escalate::is_no(text) => {
@@ -101,11 +167,15 @@ pub const PROMPT: &str = "\
 You are Jarvis's ears. Jarvis is the user's voice assistant for their coding agents; the user \
 also talks to friends on voice calls and to people in the room, and sometimes talks about \
 Jarvis to them. You get one line the microphone heard (transcribed by a speech recognizer: \
-no punctuation, some words may be wrong) and how it was heard. Decide whether the user said it \
-TO Jarvis (a request, a question or an answer for him), or was talking ABOUT Jarvis (or to \
-someone else), or whether it is UNCLEAR (garbled, or you can't tell). When in doubt between \
-TO_ME and ABOUT, say UNCLEAR: Jarvis must never act on a guess. Reply with exactly one word: \
-TO_ME, ABOUT or UNCLEAR.";
+no punctuation, some words may be wrong), how it was heard, and the last exchange between the \
+user and Jarvis. Decide whether the user said it TO Jarvis (a request, a question or an answer \
+for him), or was talking ABOUT Jarvis (or to someone else), or whether it is UNCLEAR (garbled, \
+or you can't tell). When in doubt between TO_ME and ABOUT, say UNCLEAR: Jarvis must never act \
+on a guess. But when the line was heard in a conversation with Jarvis (the user called him a \
+moment ago and they are talking), the default flips: say TO_ME unless the line is clearly said \
+to someone else (\"hold on babe\", \"I was talking to Dale\") or about Jarvis (\"Jarvis is \
+this AI thing I built\"); a line that follows on from the last exchange is TO_ME. Reply with \
+exactly one word: TO_ME, ABOUT or UNCLEAR.";
 
 /// How the model check runs.
 #[derive(Debug, Clone)]
@@ -154,9 +224,14 @@ pub fn check_args(cfg: &CheckConfig) -> Vec<String> {
     args
 }
 
-/// The line as the model gets it.
-pub fn check_prompt(line: &str, how: &str) -> String {
-    format!("<line>{}</line>\n<how>{how}</how>\n", line.trim())
+/// The line as the model gets it (`last`: the last exchange, may be
+/// empty).
+pub fn check_prompt(line: &str, how: &str, last: &str) -> String {
+    let mut p = format!("<line>{}</line>\n<how>{how}</how>\n", line.trim());
+    if !last.trim().is_empty() {
+        p.push_str(&format!("<last>\n{}\n</last>\n", last.trim()));
+    }
+    p
 }
 
 /// The verdict in the model's reply (`--output-format json`, or plain).
@@ -184,13 +259,15 @@ pub fn parse_verdict(stdout: &str) -> Option<Verdict> {
 }
 
 impl Check {
-    /// Ask the model about `line` (`how`: how it was heard).
+    /// Ask the model about `line` (`how`: how it was heard; `last`: the
+    /// last exchange).
     pub async fn ask(
         &self,
         claude: &Path,
         work_dir: &Path,
         line: &str,
         how: &str,
+        last: &str,
     ) -> Result<Verdict, String> {
         std::fs::create_dir_all(work_dir).map_err(|e| e.to_string())?;
         let mut cmd = tokio::process::Command::new(claude);
@@ -211,7 +288,7 @@ impl Check {
         let mut child = cmd
             .spawn()
             .map_err(|e| format!("couldn't start {}: {e}", claude.display()))?;
-        let prompt = check_prompt(line, how);
+        let prompt = check_prompt(line, how, last);
         let mut stdin = child.stdin.take().expect("piped");
         let run = async move {
             stdin.write_all(prompt.as_bytes()).await?;
@@ -281,7 +358,7 @@ mod tests {
         // Mentioned mid-sentence, neither way: the model decides.
         assert_eq!(rules("so jarvis and me went", true, WAKE, false), None);
         // In the follow-up window: a plain yes/no is an answer; the rest
-        // is the model's call.
+        // is the model's call, but for lines clearly to someone else.
         assert_eq!(
             rules("Yeah do that", false, Trigger::FollowUp, false),
             Some(Verdict::ToMe)
@@ -291,8 +368,56 @@ mod tests {
             Some(Verdict::ToMe)
         );
         assert_eq!(
-            rules("Babe want pizza tonight", false, Trigger::FollowUp, false),
+            rules("Want pizza tonight", false, Trigger::FollowUp, false),
             None
+        );
+        assert_eq!(
+            rules("Babe want pizza tonight", false, Trigger::FollowUp, false),
+            Some(Verdict::Others)
+        );
+        // In a conversation: for him by default...
+        const CONV: Trigger = Trigger::Conversation;
+        for line in ["What about the server", "Merge it", "And the other one?"] {
+            assert_eq!(
+                rules(line, false, CONV, false),
+                Some(Verdict::ToMe),
+                "{line}"
+            );
+        }
+        // ...unless it's clearly for someone else, or about him.
+        for line in [
+            "Hold on babe",
+            "Babe want pizza tonight",
+            "Nah I was talking to Dale",
+            "Nah bro",
+            "Hang on guys",
+            "One sec honey",
+        ] {
+            assert_eq!(
+                rules(line, false, CONV, false),
+                Some(Verdict::Others),
+                "{line}"
+            );
+        }
+        assert_eq!(
+            rules("Jarvis is this AI thing I built", false, CONV, false),
+            Some(Verdict::AboutMe)
+        );
+        // The same line with its "Jarvis" taken for a call: the model.
+        assert_eq!(rules("Is this AI thing I built", true, CONV, false), None);
+        assert_eq!(
+            rules("What's running", true, CONV, false),
+            Some(Verdict::ToMe)
+        );
+        assert_eq!(
+            rules("No I'm talking to you", false, CONV, false),
+            Some(Verdict::ToMe)
+        );
+        // Mentioned mid-sentence: the model (with the last exchange).
+        assert_eq!(rules("so jarvis and me went", false, CONV, false), None);
+        assert_eq!(
+            rules("Hold on babe", false, Trigger::FollowUp, false),
+            Some(Verdict::Others)
         );
         // The hotkey: the user's own hand.
         assert_eq!(
@@ -316,7 +441,12 @@ mod tests {
         assert_eq!(parse_verdict("TO_ME"), Some(Verdict::ToMe));
         let err = serde_json::json!({"type": "result", "is_error": true, "result": "TO_ME"});
         assert_eq!(parse_verdict(&err.to_string()), None);
-        assert!(check_prompt(" hi ", "after the wake word").contains("<line>hi</line>"));
+        assert!(check_prompt(" hi ", "after the wake word", "").contains("<line>hi</line>"));
+        assert!(!check_prompt("hi", "", " ").contains("<last>"));
+        assert!(
+            check_prompt("yeah", "in a conversation", "Jarvis: Want it?")
+                .contains("<last>\nJarvis: Want it?\n</last>")
+        );
         let args = check_args(&CheckConfig::default());
         assert!(
             args.windows(2)

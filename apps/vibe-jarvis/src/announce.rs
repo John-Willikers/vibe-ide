@@ -308,6 +308,10 @@ pub struct Env {
     pub away: bool,
     /// He was told to go quiet (the wake word is muted).
     pub muted: bool,
+    /// He's in a conversation with the user: like the user talking, not
+    /// now (unless they asked, "what you got?"); it all waits till it
+    /// closes.
+    pub conversation: bool,
 }
 
 /// Why he kept quiet ([`Action::Summary`]).
@@ -483,7 +487,7 @@ impl Desk {
             self.chimed = false;
             return Action::Idle;
         }
-        if env.busy {
+        if env.busy || (env.conversation && !self.asked) {
             return Action::Idle;
         }
         if let Some(since) = self.held_since {
@@ -585,6 +589,48 @@ impl Announcer {
     pub fn poke(&self) {
         self.wake.notify_one();
     }
+
+    /// The brain's context section for what he last brought up
+    /// ([`spoke_up_section`]).
+    pub fn context_section(&self) -> String {
+        spoke_up_section(self.desk().last(), vibe_client::jarvis::now_ms())
+    }
+}
+
+/// How long what he last brought up stays in the brain's context.
+pub const SPOKE_UP_FRESH_MS: u64 = 10 * 60 * 1000;
+
+/// The brain's context lines for `last` (what he last said on his own,
+/// and when), while fresh: so "yeah, allow it" or "tell me more" right
+/// after an announcement is about it. A prompt waiting names its session,
+/// for `answer_prompt`.
+pub fn spoke_up_section(last: Option<&(Item, u64)>, now_ms: u64) -> String {
+    let Some((item, at)) = last else {
+        return String::new();
+    };
+    if now_ms.saturating_sub(*at) > SPOKE_UP_FRESH_MS {
+        return String::new();
+    }
+    let mut out = format!(
+        "You last spoke up on your own at {}: \"{}\"",
+        crate::context::clock(*at),
+        brief(item)
+    );
+    match (&item.session_id, item.kind) {
+        (Some(sid), Kind::Prompt) => out.push_str(&format!(
+            " (session id {} on host key {}). If the user's words answer it (\"yeah, allow it\", \
+             \"no\", or what to tell it), call answer_prompt with that session and their words.\n",
+            crate::context::short_id(sid),
+            item.host
+        )),
+        (Some(sid), _) => out.push_str(&format!(
+            " (session id {} on host key {}).\n",
+            crate::context::short_id(sid),
+            item.host
+        )),
+        (None, _) => out.push('\n'),
+    }
+    out
 }
 
 /// `item` in a few words, for a summary ("Fix the parser is done").
@@ -777,6 +823,7 @@ impl crate::app::Jarvis {
             voices,
             away,
             muted,
+            conversation: self.in_conversation(),
         }
     }
 
@@ -830,6 +877,8 @@ impl crate::app::Jarvis {
         } else if env.muted {
             let until = self.hub.status().ears.muted_until_ms;
             format!("I'm muted till {}", crate::context::clock(until))
+        } else if env.conversation {
+            "we're talking (it waits till the conversation's over)".to_string()
         } else {
             String::new()
         };
@@ -984,6 +1033,29 @@ mod tests {
     }
 
     #[test]
+    fn the_last_prompt_he_spoke_up_about_is_in_the_context_while_fresh() {
+        let mut it = item(Kind::Prompt, "s2", 1_000);
+        it.session_id = Some("abcdef1234".into());
+        it.name = "The tavern".into();
+        it.host = "box".into();
+        let last = (it, 1_000);
+        let s = spoke_up_section(Some(&last), 61_000);
+        assert!(s.contains("\"Boss, The tavern is waiting on you.\""), "{s}");
+        assert!(s.contains("(session id abcdef12 on host key box)"), "{s}");
+        assert!(s.contains("call answer_prompt"), "{s}");
+        // Stale, or nothing said: nothing.
+        assert_eq!(
+            spoke_up_section(Some(&last), 1_000 + SPOKE_UP_FRESH_MS + 1),
+            ""
+        );
+        assert_eq!(spoke_up_section(None, 0), "");
+        // A done isn't answered.
+        let mut done = last.clone();
+        done.0.kind = Kind::Done;
+        assert!(!spoke_up_section(Some(&done), 2_000).contains("answer_prompt"));
+    }
+
+    #[test]
     fn prompts_go_before_done_before_ci() {
         let mut q = Queue::default();
         q.push(item(Kind::CiFailed, "ci", 1));
@@ -1050,6 +1122,7 @@ mod tests {
         voices: false,
         away: false,
         muted: false,
+        conversation: false,
     };
     const TALK: Env = Env {
         voices: true,
@@ -1100,6 +1173,26 @@ mod tests {
         assert_eq!(d.step(120_000, TALK), Action::Chime);
         assert_eq!(said(d.step(120_500, QUIET)), "s2");
         assert_eq!(d.last().unwrap().1, 120_500);
+    }
+
+    #[test]
+    fn an_open_conversation_is_like_the_user_talking() {
+        let mut d = Desk::default();
+        let talking = Env {
+            conversation: true,
+            ..QUIET
+        };
+        d.push(item(Kind::Done, "s1", 0));
+        // Queued while they talk, however long...
+        for t in [1_000, 60_000, 10 * 60_000] {
+            assert_eq!(d.step(t, talking), Action::Idle, "at {t}");
+        }
+        // ...said once it closes.
+        assert_eq!(said(d.step(10 * 60_000 + 1, QUIET)), "s1");
+        // "What you got?" in the conversation: out with it.
+        d.push(item(Kind::Done, "s2", 0));
+        d.resume();
+        assert_eq!(said(d.step(11 * 60_000, talking)), "s2");
     }
 
     #[test]

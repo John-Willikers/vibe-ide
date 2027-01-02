@@ -269,6 +269,15 @@ impl Hub {
         }
     }
 
+    /// Ask the GUIs watching to open `req` ("work on AOS-Godot"). False
+    /// when none watches (start one instead).
+    pub fn open_project(&self, req: vibe_client::jarvis::OpenProject) -> bool {
+        if self.tx.receiver_count() == 0 {
+            return false;
+        }
+        self.tx.send(Event::Open(req)).is_ok()
+    }
+
     /// A panel request waiting for a GUI ([`show_panel`](Self::show_panel)),
     /// taken.
     pub fn take_panel_request(&self) -> bool {
@@ -299,11 +308,14 @@ pub fn health_of(s: &Status) -> Health {
     Health::Ok
 }
 
-/// The tray tooltip: "thinking…" while a typed question is being
-/// answered, else the health.
+/// The tray tooltip: "thinking…" while a question is being answered,
+/// "in a conversation" while he takes what the user says without the
+/// wake word, else the health.
 pub fn tip_of(s: &Status) -> &'static str {
     if s.health == Health::Ok && s.brain.state == BrainState::Thinking {
         "Jarvis: thinking…"
+    } else if s.health == Health::Ok && s.ears.conversation {
+        "Jarvis: in a conversation (no wake word needed)"
     } else {
         health_tip(s.health)
     }

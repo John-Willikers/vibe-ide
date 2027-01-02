@@ -2,9 +2,11 @@
 
 Jarvis is a tray app that keeps a connection to every Vibe IDE host you
 use (the hosts on the GUI's Connect screen) and answers questions about
-what's going on there. It reads only (#206): it can't start,
-stop or change anything. It answers out loud (#207) with the full text in
-the GUI's Jarvis panel; when it can't talk, answers are toasts.
+what's going on there, and acts on it (#210): it starts, stops and
+answers sessions and opens the GUI on a project at once, and reads risky
+actions back until you say "do it". It answers out loud (#207) with the
+full text in the GUI's Jarvis panel; when it can't talk, answers are
+toasts.
 
 ## How it fits together
 
@@ -32,6 +34,79 @@ the GUI's Jarvis panel; when it can't talk, answers are toasts.
   (`list_hosts`, `list_projects`, `session_status`, `read_last_answer`,
   `host_load`, `escalate`, `find_work`, `search_transcripts`,
   `list_agents`, `read_agent`) run in the app, over its local pipe.
+- Hands (#210): the write tools `start_session`, `stop_session`,
+  `answer_prompt` (a permission prompt gets yes/no, a chat its message, a
+  console its keys), `end_session` (the branch is kept), `discard_branch`,
+  `merge` and `open_gui`, sending the client messages the GUI sends
+  (`src/actions.rs`). The app enforces the tiers (`src/gate.rs`), not just
+  the prompt: read-only and everyday actions (start, stop, answer a plain
+  prompt, open) run at once; risky ones (end, discard, merge, or a prompt /
+  answer that deletes files, force-pushes or resets) don't run: the tool
+  returns a read-back and a confirmation id, and `confirm(id)` runs it only
+  when your next words after the read-back are "do it" ("yeah", Claude
+  confirming on its own, or "do it" to a newer question are refused). A
+  Fable offer and a read-back each keep their own answer: it goes to the
+  newer question, and words that answered an offer confirm nothing. Write
+  tools only run while the brain answers your own words: never in the turn
+  where it reads a job's result, nor for another pipe client. A confirmed
+  answer goes to exactly the permission prompt that was read back (refused
+  if it's gone), and a plain yes never allows a prompt that turned risky
+  meanwhile. Only the gate pins an answer to a prompt: a `request_id` /
+  `as_message` in Claude's own call is dropped (`actions::PIN_KEYS`), so
+  an everyday answer always goes through the risky re-check. Spoken lines
+  (the ears) reach the gate like typed ones, so "do it" works out loud;
+  the user's lines the ears take themselves (a dismiss, a hold phrase, a
+  line for someone else, "Say again?") count as words that aren't "do
+  it", and a dismiss ("we're good", "that's all") or a conversation going
+  quiet drops every read-back waiting (Debug log: "dismissed: dropped N
+  read-back(s)…" / "the conversation went quiet: dropped N read-back(s)…").
+  Right after he speaks up about a prompt waiting, the brain's context
+  has a "You last spoke up" line naming the session (and the context
+  lists the permission prompts waiting), so "yeah, allow it" answers it
+  through `answer_prompt`, gate and all. Every action, its tier and its confirmation is in the
+  Debug log (kind "action").
+- Project map (`src/projects.rs`): which host each project is on, from
+  each host's project list (on connect, every minute, when a session names
+  an unknown project, and once more when a name isn't found); it's in the
+  brain's context. "Open vibe-ide" finds the server; a project on two hosts
+  gets "Which host?".
+- `open_gui`: a GUI already watching the pipe gets `Event::Open` and
+  switches (another host: it reconnects there first); else Jarvis starts
+  `vibe-gui --remote <host> --project <name>` (`--wsl <distro>` /
+  `--state-dir <dir>` for the other hosts), with `--session <id>` or
+  `--new-session [--prompt <text>]` when asked.
+- Plan mode by voice (`src/plan.rs`): the GUI's Plan tab, out loud, over
+  the same client messages (no protocol change). `start_plan` ("let's
+  plan out the tray icon on vibe-ide": `StartPlanThread` with the words
+  as its prompt, or an inbox idea that matches) waits up to 75 s for the
+  planner's first answer and hands it to the brain, which briefs it
+  through the usual spoken / full split. That thread becomes the
+  current one (`PlanDesk`, in the brain's context: "Current Plan
+  thread …"), so follow-ups go to it with `plan_say` without naming it
+  (`ChatSend`, then the answer once its turn ends; "still thinking" past
+  the wait, and the Done announcement says when). `read_plan` has its
+  last answer, drafts and spikes (`GetPlan`), `list_plans` the threads
+  and the idea inbox, `decide_spike` approves or rejects a proposed spike,
+  `stop_planning` lets go of the current thread. `publish_drafts`
+  (`PublishDrafts`) makes GitHub issues: risky, read back with the draft
+  titles ("Create 2 GitHub issue(s) in vibe-ide from the plan …") and run
+  only on "do it". Only the write tools change the current thread (a
+  job's `read_plan` doesn't).
+- Spinning up work (`src/dispatch.rs`): `list_issues` is the Issues
+  tab's list (`ListIssues`: epics and their children, blockers, issues
+  that already have a session); `start_issue_work` is its "session from
+  issue" (`StartIssueSession`, chat view: the issue linked, an epic as an
+  Epic coordinator unless another mode is asked). The host is picked by
+  room, in one place (`dispatch::pick_host`, unit-tested): among the
+  connected hosts that have the project, one that isn't busy (CPU under
+  85%, memory under 90%, fewer than 6 sessions running) over one that is,
+  then the lowest load (40% CPU, 30% memory, 30% sessions running; no
+  sample counts as half), then the fewest sessions. The result says
+  which and why ("the server has room (CPU 12%, …); the PC is busy (CPU
+  92%, …)") for him to say in a few words. One issue starts at once; several
+  at once (or an epic's per-child sessions) is a batch: read back with the
+  host and the issues, and started only on "do it" (the host is pinned at
+  the read-back).
 - Escalation (#212): Sonnet scores each request by the rubric in
   `src/escalate.rs` (`escalate::RUBRIC`; `escalate::score` is the same
   rubric as code) and hands hard ones to `escalate`. Opus
@@ -136,9 +211,48 @@ the GUI's Jarvis panel; when it can't talk, answers are toasts.
   wake with nobody talking just before it, the hotkey, a plain yes/no in
   the follow-up window are to him; the rest goes to a one-off Haiku call
   answering TO_ME / ABOUT / UNCLEAR; ABOUT is ignored, UNCLEAR gets "Say
-  again?"). Only then does the brain hear it. When his spoken answer ends
-  in a question (and after "Yes, boss?" / "Say again?") he listens 8 s
-  for the answer without the wake word, once he's done talking.
+  again?"). Only then does the brain hear it.
+  Conversation mode (`conversation.rs`): the wake word, the hotkey, or a
+  reply after he spoke up on his own opens a conversation ("conversation
+  opened" in the Debug log). While it's open every utterance is taken
+  without the wake word (a voiced frame starts it, a second of silence
+  ends it, as after a wake) and he keeps listening after each answer. It
+  is still only the user: the voice check runs on every line (and fails
+  closed), and "talking to me?" runs too, with the default flipped: a line
+  is for him unless it's clearly for someone else ("hold on babe", "nah I
+  was talking to Dale", someone called babe / bro / guys / mom… at the
+  front or the end; "ignored: talking to someone else") or about him
+  ("Jarvis is…"); those are ignored and the conversation stays open. Only
+  lines the rules can't settle (Jarvis mentioned mid-sentence, a "Jarvis
+  is…" that may be a call) go to the Haiku check, with the last exchange
+  in a `<last>` tag. It closes ("conversation closed: …" with why) when
+  the user dismisses him ("fuck off", "never mind", "that's all", "thanks,
+  that's it", "we're good", "I'm done"; in a conversation also "later
+  Jarvis" / "thanks Jarvis"): a soft chime, nothing said; when the brain
+  ends its reply with `<end/>` (the system prompt: when the request is
+  handled and nothing's pending; the app ignores it while his spoken
+  answer ends in a question, a read-back waits for "do it" or a Fable /
+  retry yes is pending, logging "the brain would end the conversation,
+  but …"); after
+  `conversation_idle_secs` (20 by default, in `jarvis.json`'s `ears`)
+  without a word from the user once he's done talking (only the user's
+  voice counts: other voices, the TV, don't hold it open; the spell
+  doesn't run out while a line of the user's is being answered); and on
+  mute, the ears turned off, enrollment or a lost microphone. A
+  conversation line heard just before it closed is dropped ("ignored: the
+  conversation closed"); the brain gets one line at a time. He never
+  captures while he talks (headphones, no echo cancellation): only the
+  barge-in phrases cut in, and "hold up" / "Jarvis, stop" stop him but
+  keep the conversation open (a barge-in's second of silence counts from
+  when he stops); a line he starts talking over ends right there, his
+  voice never in it. No conversation while muted (the hotkey is one-shot
+  then), nor before enrollment: without a voiceprint every line needs the
+  wake word, and replies without it are "ignored: no voiceprint,
+  conversation lines need one". The
+  tray tooltip says "in a conversation", the Ears tab "listening
+  (conversation…)". Outside a conversation, after he speaks up on his own
+  he listens `follow_up_secs` (8) for a reply without the wake word; a
+  reply for him opens a conversation.
   Push-to-talk: a global hotkey (`Ctrl+Alt+J` by default; the tray
   registers it with `RegisterHotKey`), the tray's Listen now and the Ears
   tab's button. Enrollment ("Teach Jarvis my voice…" in the tray, or the
@@ -160,9 +274,12 @@ the GUI's Jarvis panel; when it can't talk, answers are toasts.
   "Boss, Dale's tavern dialogue is waiting on you." A prompt already
   answered is dropped unsaid. Only voice and a chime (toasts without a
   voice): never a window. He waits while he talks, thinks or hears you,
-  and while the ears hear anyone talking (a voice within 1.5 s); after
+  while a conversation is open (it all comes once it closes, unless you
+  ask "what you got?" in it), and while the ears hear anyone talking (a
+  voice within 1.5 s); after
   20 s without a gap, one soft chime. After each he listens 8 s without
-  the wake word: "not right now" / "give me a sec" / "later" holds it
+  the wake word (a reply opens a conversation): "not right now" / "give
+  me a sec" / "later" holds it
   (and what comes after, quietly); "okay, go ahead" / "what you got?"
   (or the Held tab's Go ahead) says them, from where he left off, gap or
   not. Held 15 minutes: one soft chime. Muted ("go quiet") or away, he
@@ -251,8 +368,15 @@ the GUI's Jarvis panel; when it can't talk, answers are toasts.
 - The ears: `tests/ears_fake.rs` (every `cargo test`): the decisions on
   fake engines (tones for voices): the user's wake answered, another
   voice dropped, lines about him ignored, a mumble gets "Say again?" and
-  the answer is heard in the follow-up window, quiet / dismiss /
-  barge-in, turning the ears off and on. `tests/ears.rs` plays WAV clips
+  the answer is heard without the wake word, quiet / dismiss /
+  barge-in, turning the ears off and on; conversations: three lines after
+  one wake all answered, another voice / "hold on babe" / "I was talking
+  to Dale" ignored with it still open, "fuck off" / "that's all" / "later
+  Jarvis" close it, the brain's `<end/>` closes it unless he asked a
+  question, a quiet spell closes it (on the microphone's clock), mute
+  closes it, barge-in keeps it and talk while he speaks isn't heard, the
+  announcer waits for it to close and a reply to an announcement opens
+  one. `tests/ears.rs` plays WAV clips
   (`tests/fixtures/ears/`, made by `scripts/jarvis-ears-fixtures.sh`:
   Kokoro voices stand in for the user and for others) into the real
   engines; it downloads the models (~115 MB) once, so it's ignored by
@@ -269,6 +393,17 @@ the GUI's Jarvis panel; when it can't talk, answers are toasts.
   buttons, away against a real daemon's hub and back on a touch);
   `tests/ears_fake.rs` has the spoken "not right now" in the follow-up
   window and the wait for a gap.
+- Hands: `tests/hands.rs`, `tests/actions.rs`,
+  `tests/projects.rs`, `tests/open_gui.rs`: the write tools, "do it",
+  "Which host?", launch-or-switch; `tests/plan.rs`: a Plan thread
+  started out loud with the planner's answer back, a spoken follow-up to
+  the current thread, drafts read back, publish held until "do it",
+  an inbox idea planned, stop_planning, a slow planner;
+  `tests/dispatch.rs`: two daemons with the project, seeded issue caches:
+  the list, one issue on the host with fewer sessions, an epic, a batch
+  held until "do it".
+- `cargo test -p vibe-gui --no-default-features --lib cli`: `--project` and
+  friends, parsing back what Jarvis builds.
 - `scripts/jarvis-shot.sh`: the GUI's panel under Xvfb.
 
 ## Trying a dev build (the Run button)
@@ -397,7 +532,23 @@ Jarvis" on the last page, or start "Vibe Jarvis" from the Start menu).
     (0.xx < 0.50)". Tell a friend on Discord "I told Jarvis to do that":
     nothing (if he woke at all: "ignored: talking about me").
 24. "Hey Jarvis" then a mumble: "Say again?", and he takes the answer
-    without the wake word for 8 s. "Hey Jarvis" alone: "Yes, boss?".
+    without the wake word. "Hey Jarvis" alone: "Yes, boss?".
+24a. Conversation: "Hey Jarvis, what's running?", then (no wake word)
+    "and the server?", "what about the tests?": each answered. The tray
+    tooltip says "in a conversation", the Ears tab "listening
+    (conversation…)". Mid-conversation say "hold on babe" and "nah I was
+    talking to Dale": ignored (Debug log: "ignored: talking to someone
+    else"), the next question still answered. Have someone else talk:
+    "ignored: another voice". Say "that's all" (or "fuck off", "later
+    Jarvis"): a soft chime, "conversation closed: dismissed", and talk
+    without the wake word is ignored again. Start another and say nothing
+    for 20 s after he finishes: "conversation closed: idle". Ask something
+    he can fully handle ("is the server up?"): he may end it himself
+    ("conversation closed: the brain ended it"), never right after asking
+    you something. While he answers in a conversation, talk over him
+    (not "hold up"): nothing is captured; "hold up" stops him and the
+    conversation stays open. A session finishing mid-conversation is
+    announced only after it closes.
 25. During a long brief, "hold up" (or "Jarvis, stop"): he stops
     mid-sentence and listens. "Hey Jarvis, never mind" while he talks:
     he stops and says nothing.
@@ -443,3 +594,51 @@ Jarvis" on the last page, or start "Vibe Jarvis" from the Start menu).
 35. "Hey Jarvis, go quiet for an hour", then let two sessions finish:
     nothing said. "Hey Jarvis, you can listen again" (hotkey): "While I
     was quiet, boss: 2 things. …".
+### Hands (#210), with the GUI closed and then open
+
+36. "Work on AOS-Godot" (a project only on the PC): with the GUI closed it
+    starts on "This computer" and opens AOS-Godot; with the GUI open on the
+    server it switches to This computer and opens it. The Debug log shows
+    `open_gui (everyday): running`.
+37. "Open vibe-ide": the GUI opens (or switches to) the server's vibe-ide.
+    A project on both hosts: Jarvis asks which host first.
+38. "Start a session on vibe-ide to fix the tray icon": it starts on the
+    server at once (no read-back); the GUI shows it.
+39. "Merge the Dale one": Jarvis reads it back and asks for "do it";
+    "yeah" doesn't merge; "do it" does. Same for "end it" and "discard
+    the branch".
+40. From a terminal: `vibe-gui.exe --remote <server> --project vibe-ide
+    --new-session --prompt "say hi"` opens the project and starts the
+    session.
+41. By voice: "hey Jarvis, merge the Dale one", then (no wake word, in
+    the follow-up window) "do it": merged. A session asks permission
+    for `cargo test`; he says it's waiting on you; "yeah, allow it": it
+    runs. One asking for `rm -rf target`: "yeah, allow it" gets a
+    read-back, and only "do it" allows it.
+
+### Plan mode by voice
+
+42. "Hey Jarvis, let's plan out a dark mode for the tray on vibe-ide":
+    after a bit he briefs what the planner asks back. The GUI's Plan tab
+    shows the new thread with your words as its first message.
+43. Answer the planner's question out loud (in the follow-up window or
+    with "hey Jarvis", not naming the plan): it lands in the same thread;
+    he briefs the answer. "What have we got so far?": the drafts.
+44. "Make those issues": he reads back the titles and waits; "yeah"
+    doesn't publish; "do it" does, and he says the issue numbers. The
+    Plan tab shows them published.
+45. "We're done planning", then "what's running?": an ordinary answer
+    (nothing goes to the planner).
+
+### Spinning up work
+
+46. "Hey Jarvis, what's open on vibe-ide?": he sums up the Issues tab.
+47. "Start #N on vibe-ide": he starts it at once and says where and why
+    ("on the server: it's got room"). The GUI's Issues tab shows the
+    session on it.
+48. With a game running on the PC and a project on both the PC and the
+    server: "work on #N there" without naming a host goes to the server,
+    and he says the PC's busy.
+49. "Start the Jarvis epic": one Epic session (the coordinator) starts.
+50. "Work on the open issues on vibe-ide": he reads back the issues and
+    the host and waits; "do it" starts them.
