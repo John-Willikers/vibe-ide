@@ -198,7 +198,8 @@ const QUESTION_LEADS: [&str; 29] = [
     "whys", "shouldnt", "wouldnt", "couldnt", "you",
 ];
 
-/// A typed question that still asks for something: "can you merge it?".
+/// A typed question that still asks for something: "can you merge it?",
+/// "can we close it out?".
 const POLITE_ASKS: [&str; 4] = ["can", "could", "would", "will"];
 
 /// Any of these anywhere in the user's words this turn and the rule never
@@ -367,9 +368,11 @@ pub fn is_request(line: &str) -> bool {
         return false;
     };
     let first = w[i].as_str();
-    // A typed "?" makes it a question, unless it's "can you merge it?".
+    // A typed "?" makes it a question, unless it's "can you merge it?" or
+    // "can we close out that session?".
     if line.contains('?') {
-        return POLITE_ASKS.contains(&first) && w.get(i + 1).is_some_and(|n| n == "you");
+        return POLITE_ASKS.contains(&first)
+            && w.get(i + 1).is_some_and(|n| n == "you" || n == "we");
     }
     // "Have Fable look at it" asks; "have you merged it?" doesn't.
     if matches!(first, "have" | "has") {
@@ -1256,6 +1259,30 @@ mod tests {
         s.subjects = vec!["s:tray".into()];
         assert!(matches!(rule(&s, &end, &all), Rule::No(_)));
         assert!(yes(&rule(&said(&["close the tray one"]), &end, &all)));
+    }
+
+    #[test]
+    fn close_out_that_session_ends_the_one_just_discussed() {
+        let all = sessions();
+        let end = on("end_session", Family::End, "s:tray", &["fix the tray icon"]);
+        for line in [
+            "Can we close out that session",
+            "Can we close out that session?",
+            "could we close it out?",
+            "can you close that one out?",
+            "let's close it out",
+        ] {
+            let mut s = said(&[line]);
+            s.subjects = vec!["s:tray".into()];
+            let r = rule(&s, &end, &all);
+            assert!(yes(&r), "{line}: {r:?}");
+        }
+        // Still questions, not asks.
+        for line in ["can we close it later?", "should we close it out?"] {
+            let mut s = said(&[line]);
+            s.subjects = vec!["s:tray".into()];
+            assert!(!yes(&rule(&s, &end, &all)), "{line}");
+        }
     }
 
     #[test]
