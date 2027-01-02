@@ -32,7 +32,9 @@
 //!   user ask for it?"; [`projects`]: which
 //!   host a project is on; [`plan`]: Plan mode by voice (the current
 //!   Plan thread, its drafts published when asked for); [`dispatch`]:
-//!   starting work on issues on the host with room; [`desktop`]: window control on
+//!   starting work on issues on the host with room; [`runs`]: a
+//!   project's run targets (built on its host, launched on this PC);
+//!   [`desktop`]: window control on
 //!   Windows (minimize Discord, bring up Vibe IDE); [`computer`]: computer
 //!   use on Windows (screenshots, click, type, keys; the panic stop);
 //!   [`mcp`]: the `vibe-jarvis mcp` server Claude
@@ -74,6 +76,7 @@ pub mod plan;
 pub mod presence;
 pub mod projects;
 pub mod reply;
+pub mod runs;
 pub mod server;
 pub mod settings;
 pub mod snapshot;

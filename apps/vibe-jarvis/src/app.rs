@@ -63,6 +63,9 @@ pub struct Config {
     /// Computer use's settings: the panic stop's hotkey, the step budget
     /// (`jarvis.json`'s `computer`).
     pub computer: crate::settings::ComputerSettings,
+    /// Where run targets' programs are downloaded to and launched from
+    /// ([`crate::runs`]).
+    pub runs_dir: PathBuf,
 }
 
 /// How long a tool call may hold the brain's turn before it goes on in
@@ -121,6 +124,7 @@ impl Config {
             computer: crate::settings::default_path()
                 .map(|p| crate::settings::JarvisSettings::load_from(&p).computer)
                 .unwrap_or_default(),
+            runs_dir: default_work_dir().join("launches"),
         }
     }
 }
@@ -153,6 +157,8 @@ pub struct Jarvis {
     pub haiku: crate::authorize::Haiku,
     /// Computer use: the last screenshot, the step budget, the panic stop.
     pub computer: Arc<crate::computer::Computer>,
+    /// The programs run targets launched on this PC.
+    pub runner: Arc<crate::runs::Runner>,
     /// The user's turn being said as it's written (words added to it
     /// re-arm it).
     stream: std::sync::Mutex<Vec<Arc<crate::reply::Streamed>>>,
@@ -253,8 +259,10 @@ impl Jarvis {
         computer
             .budget
             .store(cfg.computer.budget(), std::sync::atomic::Ordering::SeqCst);
+        let runner = crate::runs::Runner::new(cfg.runs_dir.clone());
         let jarvis = Arc::new(Self {
             haiku,
+            runner,
             cfg,
             hub,
             pool,
@@ -323,6 +331,9 @@ impl Jarvis {
             }
         }
         log::info!("quitting");
+        // What run_target launched goes with him (its Job would end it
+        // anyway): never left running unseen.
+        self.runner.kill_all();
         self.hub.ui().quit();
     }
 
@@ -1091,6 +1102,15 @@ impl Jarvis {
             crate::dispatch::run(&self.pool, name, args)
                 .await
                 .map(|t| crate::hub::clip(&t, crate::tools::MAX_RESULT))
+        } else if crate::runs::is_run_tool(name) {
+            let ctx = crate::runs::Ctx {
+                pool: &self.pool,
+                runner: &self.runner,
+                hub: &self.hub,
+            };
+            crate::runs::run(&ctx, name, args)
+                .await
+                .map(|t| crate::hub::clip(&t, crate::tools::MAX_RESULT))
         } else {
             crate::tools::call(&self.pool, name, args).await
         };
@@ -1208,6 +1228,7 @@ impl Jarvis {
             gists: &self.gists,
             haiku: &self.haiku,
             computer: &self.computer,
+            runner: &self.runner,
         }
     }
 

@@ -9,8 +9,6 @@
 /// The process panel (CPU, memory and every process of a run).
 pub mod procs;
 
-use std::path::{Path, PathBuf};
-
 use vibe_proto::{RunEnd, RunInfo, RunPhase, RunPlace, RunProfileInfo, RunScope};
 
 /// Lines of the log quoted by **Send to agent**.
@@ -377,40 +375,9 @@ pub fn button_dot(live: bool, tone: Tone) -> Option<Tone> {
     }
 }
 
-/// Where a client run's artifacts are saved: `<base>/runs/<run id>/`.
-pub fn artifact_dir(base: &Path, run_id: &str) -> PathBuf {
-    let safe: String = run_id
-        .chars()
-        .map(|c| {
-            if c.is_ascii_alphanumeric() || c == '-' {
-                c
-            } else {
-                '_'
-            }
-        })
-        .collect();
-    base.join("runs").join(safe)
-}
-
-/// `name` (from the daemon) as a plain file name: no directories, drive
-/// letters or odd characters.
-pub fn safe_file_name(name: &str) -> String {
-    let base = name.rsplit(['/', '\\']).next().unwrap_or_default();
-    let clean: String = base
-        .chars()
-        .map(|c| {
-            if c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_') {
-                c
-            } else {
-                '_'
-            }
-        })
-        .collect();
-    match clean.trim_start_matches('.') {
-        "" => "artifact".into(),
-        _ => clean,
-    }
-}
+// Where a client run's artifacts are saved, and under what file names:
+// shared with Jarvis, which launches client runs too.
+pub use vibe_launch::{artifact_dir, safe_file_name};
 
 /// The URL **Open** shows for a port reachable at `local_port`.
 pub fn url(local_port: u16, path: &str) -> String {
@@ -652,6 +619,8 @@ pub fn add_target_prompt(profile: &RunProfileInfo) -> String {
 
 #[cfg(test)]
 mod tests {
+    use std::path::{Path, PathBuf};
+
     use super::*;
     use vibe_proto::{LauncherExit, RunArtifact, RunModuleInfo, RunPort, RunScope, RunTargetInfo};
 

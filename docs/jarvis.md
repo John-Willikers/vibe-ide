@@ -183,6 +183,25 @@ toasts.
   it at once, and when it's the brain's idea he asks first, with the draft
   titles ("Create 2 GitHub issue(s) in vibe-ide from the plan …"). Only the write tools change the current thread (a
   job's `read_plan` doesn't).
+- Running a project (`src/runs.rs`): the Run button without the GUI.
+  `list_run_targets` is the project's (or a session's) run profile
+  (`GetRunProfile`): each target, where it runs, the default, and the
+  current run (`ListRuns`), plus, for a program he launched, whether it
+  still runs and its last output. `run_target` ("run Vibe IDE") starts one
+  (`StartRun`) on the project's host and sees it through. A client target
+  is built there, then its artifacts are downloaded to
+  `%LOCALAPPDATA%\Vibe IDE\jarvis\launches\runs\<run>` and the first is
+  launched on the PC (`vibe_launch`, in a Job Object, output in
+  `.jarvis-output.log` there). A server target runs on the host: done
+  when its ports answer, or when it ends if it has no ports (tests). A
+  host target runs only on the PC's own host. With no target named, he
+  picks the last one run for that project, else the first runnable (what
+  ▶ picks). A program that exits within 3 s counts as a failure, with its
+  output. A build takes minutes, so the call goes on in the background
+  and he reports back. `stop_run` kills the program here and stops the
+  run on the host. Both tools are everyday, and what he launched stops
+  when he quits. The GUI's Run view sees the run too, but never launches
+  one it didn't start.
 - Spinning up work (`src/dispatch.rs`): `list_issues` is the Issues
   tab's list (`ListIssues`: epics and their children, blockers, issues
   that already have a session); `start_issue_work` is its "session from
@@ -745,6 +764,7 @@ toasts.
 | Kokoro voice model | `%LOCALAPPDATA%\Vibe IDE\models\tts-kokoro-multi-lang-v1_0` |
 | Ears' models (wake word, voice check; the recognizer is live dictation's) | `%LOCALAPPDATA%\Vibe IDE\models\ears-*`, `streaming-zipformer-en-2023-06-26` |
 | The user's voiceprint | `%LOCALAPPDATA%\Vibe IDE\jarvis\voiceprint.json` |
+| Run targets he launched (and the last target per project) | `%LOCALAPPDATA%\Vibe IDE\jarvis\launches` |
 | Start with Windows | `HKCU\Software\Microsoft\Windows\CurrentVersion\Run`, value `Vibe Jarvis` |
 
 `vibe-jarvis --console` logs to the terminal that started it instead.
@@ -1280,3 +1300,18 @@ Jarvis" on the last page, or start "Vibe Jarvis" from the Start menu).
 71. An app running as administrator in front (Task Manager, an elevated
     terminal): he refuses ("runs as administrator…"), nothing is sent,
     and he never claims it worked.
+
+### Running a project
+
+72. GUI closed: "Hey Jarvis, run Vibe IDE." He says he's on it. Minutes
+    later he says it's up, and the dev Vibe IDE (gui-windows) opens on the
+    PC. No GUI was needed and nothing switched hosts.
+73. "What did it print?" / "Is it still running?": he answers from
+    `list_run_targets` (the last lines of its output). "Stop it": the
+    dev GUI closes.
+74. "Run the Jarvis build of Vibe IDE": gui-jarvis-windows runs. "Run
+    Vibe IDE" after that runs that same one again (it's the last one
+    run).
+75. A broken build (a syntax error on a branch): "run the tray session's
+    branch": he says the build failed and where to find the log.
+
