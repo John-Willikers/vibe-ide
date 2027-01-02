@@ -85,7 +85,7 @@ async fn minimize_discord_and_bring_up_vibe_ide() {
     let a = ask_ok(&jarvis, "what's open || tool list_windows {}").await;
     assert!(a.starts_with("list_windows said: 4 window(s) open"), "{a}");
     assert!(
-        a.contains("\"#general - Discord\" (Discord.exe, normal, in front, id w1)"),
+        a.contains("\"#general - Discord\" (Discord.exe, normal, in front, id w1p1389)"),
         "{a}"
     );
     assert!(!a.contains("vibe-jarvis.exe"), "{a}");
@@ -149,7 +149,7 @@ async fn two_chrome_windows_go_back_to_the_brain() {
     // The user picks one: by its id.
     let a = ask_ok(
         &jarvis,
-        r#"the youtube one || tool window {"target": "w4", "action": "minimize"}"#,
+        r#"the youtube one || tool window {"target": "w4p138c", "action": "minimize"}"#,
     )
     .await;
     assert!(a.starts_with("window said: Minimized \"YouTube"), "{a}");

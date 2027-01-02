@@ -80,9 +80,11 @@ impl WindowInfo {
         }
     }
 
-    /// The id the tools show and take ("w1a2b").
+    /// The id the tools show and take ("w1a2bp3c4"): the handle and the
+    /// process, so a handle Windows reused for another app's window
+    /// never names it.
     pub fn key(&self) -> String {
-        format!("w{:x}", self.id)
+        format!("w{:x}p{:x}", self.id, self.pid)
     }
 
     /// How it's named in a tool result.
@@ -154,8 +156,11 @@ pub enum Outcome {
     Flashed,
     /// `minimize`: still in front (a full-screen game holding on).
     WontLetGo,
-    /// The window is gone (closed since it was listed).
+    /// The window is gone (closed since it was listed, or its handle is
+    /// another process's now): untouched.
     Gone,
+    /// The app isn't responding (`IsHungAppWindow`): untouched.
+    Hung,
     /// Nothing changed (an app running as administrator ignores us).
     NoEffect,
 }
@@ -166,9 +171,11 @@ pub trait WindowBackend: Send + Sync {
     /// recently active first): visible, not tool windows, not cloaked,
     /// not the shell's. Jarvis's own are left out by [`apps`].
     fn list(&self) -> Result<Vec<WindowInfo>, String>;
-    /// Do `action` to window `id` and check how it went (it may wait a
-    /// moment: call it off the async threads).
-    fn act(&self, id: u64, action: Action) -> Result<Outcome, String>;
+    /// Do `action` to window `id` of process `pid` and check how it went
+    /// (it may wait a moment: call it off the async threads). A window
+    /// `id` that isn't `pid`'s any more (closed, the handle reused) is
+    /// [`Outcome::Gone`], untouched.
+    fn act(&self, id: u64, pid: u32, action: Action) -> Result<Outcome, String>;
 }
 
 impl std::fmt::Debug for dyn WindowBackend {
@@ -184,7 +191,7 @@ impl WindowBackend for Unsupported {
     fn list(&self) -> Result<Vec<WindowInfo>, String> {
         Err(NOT_WINDOWS.into())
     }
-    fn act(&self, _id: u64, _action: Action) -> Result<Outcome, String> {
+    fn act(&self, _id: u64, _pid: u32, _action: Action) -> Result<Outcome, String> {
         Err(NOT_WINDOWS.into())
     }
 }
@@ -236,13 +243,15 @@ impl WindowBackend for FakeWindows {
         Ok(self.windows.lock().unwrap().clone())
     }
 
-    fn act(&self, id: u64, action: Action) -> Result<Outcome, String> {
-        self.acts.lock().unwrap().push((id, action));
+    fn act(&self, id: u64, pid: u32, action: Action) -> Result<Outcome, String> {
         let stubborn = self.stubborn.lock().unwrap().contains(&id);
         let mut all = self.windows.lock().unwrap();
-        let Some(i) = all.iter().position(|w| w.id == id) else {
+        // Like Win32: the handle must still be that process's window, or
+        // nothing is touched.
+        let Some(i) = all.iter().position(|w| w.id == id && w.pid == pid) else {
             return Ok(Outcome::Gone);
         };
+        self.acts.lock().unwrap().push((id, action));
         match action {
             Action::Minimize if stubborn => return Ok(Outcome::WontLetGo),
             Action::Minimize => {
@@ -427,6 +436,20 @@ pub fn find_game(apps: &[WindowInfo], action: Action) -> Option<WindowInfo> {
     candidates.first().map(|(_, w)| (*w).clone())
 }
 
+/// A window id as [`WindowInfo::key`] writes it ("w1a2bp3c4"): the
+/// handle and the process id.
+pub fn parse_key(s: &str) -> Option<(u64, u32)> {
+    let (hwnd, pid) = s.trim().strip_prefix('w')?.split_once('p')?;
+    let hex = |h: &str| !h.is_empty() && h.chars().all(|c| c.is_ascii_hexdigit());
+    if !hex(hwnd) || !hex(pid) {
+        return None;
+    }
+    Some((
+        u64::from_str_radix(hwnd, 16).ok()?,
+        u32::from_str_radix(pid, 16).ok()?,
+    ))
+}
+
 /// `s` lowercase, words split on anything but letters and digits.
 fn norm_words(s: &str) -> Vec<String> {
     s.to_lowercase()
@@ -490,15 +513,17 @@ pub fn resolve(
     }
     let phrase = words.join(" ");
     let squashed: String = words.concat();
-    // 1. An id. (Not an open window's: a word that looks like one, "web",
-    // or a window closed since; the other rules may still match.)
-    if let Some(hex) = phrase.strip_prefix('w')
-        && !hex.is_empty()
-        && hex.chars().all(|c| c.is_ascii_hexdigit())
-        && let Ok(id) = u64::from_str_radix(hex, 16)
-        && let Some(w) = apps.iter().find(|w| w.id == id)
-    {
-        return Ok(vec![w.clone()]);
+    // 1. An id: its handle and its process both in the fresh list; else
+    // the window closed (its handle may be another app's now): nothing,
+    // and no falling through to the title rules.
+    if let Some((id, pid)) = parse_key(&phrase) {
+        return match apps.iter().find(|w| w.id == id && w.pid == pid) {
+            Some(w) => Ok(vec![w.clone()]),
+            None => Err(format!(
+                "That window ({phrase}) has closed since it was listed. Nothing was done; \
+                 list_windows shows what's open now."
+            )),
+        };
     }
     // 2. The game.
     if is_game_words(&words) {
@@ -685,8 +710,8 @@ pub async fn window(
         log("already so", &who);
         return Ok(text);
     }
-    let id = w.id;
-    let outcome = tokio::task::spawn_blocking(move || backend.act(id, action))
+    let (id, pid) = (w.id, w.pid);
+    let outcome = tokio::task::spawn_blocking(move || backend.act(id, pid, action))
         .await
         .map_err(|e| format!("the window call failed: {e}"))?
         .inspect_err(|e| log("failed", &format!("{who}: {e}")))?;
@@ -702,7 +727,12 @@ pub async fn window(
              go. Tell the user honestly (\"the game won't let go, boss\"); Alt+Tab or the \
              Windows key gets them out."
         )),
-        Outcome::Gone => Err(format!("{who} closed before I got to it.")),
+        Outcome::Gone => Err(format!(
+            "{who} closed before I got to it. Nothing was done."
+        )),
+        Outcome::Hung => Err(format!(
+            "{who} isn't responding, so I left it alone. Nothing was done."
+        )),
         Outcome::NoEffect => Err(format!(
             "I asked, but {who} didn't change: it may run as administrator, which Windows \
              doesn't let me touch. Nothing changed."
@@ -802,7 +832,7 @@ mod tests {
         assert_eq!(d[4].state_text(), "minimized");
         assert_eq!(
             d[0].describe(),
-            "\"#general - Discord\" (Discord.exe, normal, in front, id w1)"
+            "\"#general - Discord\" (Discord.exe, normal, in front, id w1p3e9)"
         );
         assert_eq!(Action::parse("Bring up"), Some(Action::BringUp));
         assert_eq!(Action::parse("close"), None);
@@ -838,13 +868,44 @@ mod tests {
         assert_eq!(ids(pick("pull requests", &d)), [5]);
         // Every word somewhere (title + exe).
         assert_eq!(ids(pick("youtube chrome", &d)), [4]);
-        // An id.
-        assert_eq!(ids(pick("w4", &d)), [4]);
-        assert!(
-            pick("w99", &d)
-                .unwrap_err()
-                .contains("No open window matches")
-        );
+        // An id (handle and process).
+        assert_eq!(d[3].key(), "w4p3ec");
+        assert_eq!(parse_key("w4p3ec"), Some((4, 0x3ec)));
+        assert_eq!(parse_key("web"), None);
+        assert_eq!(parse_key("wp"), None);
+        assert_eq!(ids(pick("w4p3ec", &d)), [4]);
+        assert!(pick("w99p1", &d).unwrap_err().contains("has closed since"));
+    }
+
+    #[tokio::test]
+    async fn a_reused_handle_never_gets_the_new_window_touched() {
+        let (hub, _) = crate::hub::tests::hub();
+        let d = desk();
+        let listed = d[3].key(); // YouTube's Chrome window, w4p3ec.
+        // It closes; Windows hands handle 4 to another app's window
+        // (a new process) before the user answers "which one?".
+        let mut now: Vec<WindowInfo> = d.into_iter().filter(|w| w.id != 4).collect();
+        let mut stranger = w(4, "Bank - Secure Login", r"C:\Bank\bank.exe", Shown::Normal);
+        stranger.pid = 0x999;
+        now.push(stranger);
+        let e = resolve(&listed, &apps(&now, 1), Action::Minimize).unwrap_err();
+        assert!(e.contains("has closed since it was listed"), "{e}");
+        // Through the tool: nothing acted on.
+        let fake = Arc::new(FakeWindows::new(now));
+        let e = window(
+            fake.clone(),
+            &hub,
+            &json!({"target": listed, "action": "minimize"}),
+        )
+        .await
+        .unwrap_err();
+        assert!(e.contains("has closed since"), "{e}");
+        assert!(fake.acts.lock().unwrap().is_empty());
+        assert_eq!(fake.get(4).unwrap().shown, Shown::Normal);
+        // And the backend itself refuses a handle of another process.
+        assert_eq!(fake.act(4, 0x3ec, Action::Minimize), Ok(Outcome::Gone));
+        assert!(fake.acts.lock().unwrap().is_empty());
+        assert_eq!(fake.get(4).unwrap().shown, Shown::Normal);
     }
 
     #[test]

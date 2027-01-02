@@ -111,7 +111,9 @@ toasts.
 - Window control on the PC (`src/desktop.rs`, #205 F25), Windows only
   (elsewhere both tools answer "Window control only works on Windows"):
   `list_windows` ("what's open?": title, app, minimized / maximized /
-  normal / full screen, which one is in front, an id like `w1a2b`) and
+  normal / full screen, which one is in front, an id like `w1a2bp3c4`:
+  the window handle and its process, so a handle Windows hands to a new
+  window after the listed one closed never names it) and
   `window(target, action)` with `minimize`, `restore`, `bring_up`
   (restore and put in front) or `maximize`. Nothing more: no closing or
   killing apps, no keystrokes or typing into them, no moving files. It's
@@ -122,7 +124,10 @@ toasts.
   tool windows, not owned ones, not cloaked, not the desktop or
   taskbars), top of the z-order first, without Jarvis's own windows.
   The target is plain words, resolved in one place (`desktop::resolve`,
-  the first rule that finds anything wins): an id; "the game" / "my game";
+  the first rule that finds anything wins): an id (its handle and process
+  both still in a fresh list, else "that window has closed since it was
+  listed" and nothing is done; `act` checks the process again right
+  before touching it); "the game" / "my game";
   an alias ("vibe ide" / "vibe" is `vibe-gui.exe` and nothing else, so a
   browser tab titled "vibe" never counts; "chrome", "edge", "steam", "vs
   code", "terminal", "godot", "unity", "unity hub"…); the executable's
@@ -146,11 +151,17 @@ toasts.
   foreground over, so `bring_up` tries `SetForegroundWindow`, then with
   its input attached to the foreground window's thread
   (`AttachThreadInput`), then after a lone synthetic ALT key-up (it
-  presses nothing); if Windows still refuses, the window is shown, its
-  taskbar button flashes (`FlashWindowEx`) and he says so. Every action
-  is checked afterwards: a game still full screen in front 0.7 s after
-  `SW_MINIMIZE` is "the game won't let go, boss", and an app that doesn't
-  change (one running as administrator) is reported, not claimed. Every
+  presses nothing, but if you're physically holding ALT at that instant
+  it counts as letting go of it); if Windows still refuses, the window is
+  shown, its taskbar button flashes (`FlashWindowEx`) and he says so.
+  Only async calls touch another app's window (`ShowWindowAsync`,
+  `SetWindowPos(SWP_ASYNCWINDOWPOS)`), so a hung or loading game can't
+  hang the tool call, and a window Windows reports as not responding
+  (`IsHungAppWindow`) is left alone ("that app isn't responding"). Every
+  action is checked afterwards: a game still full screen in front 0.7 s
+  after `SW_MINIMIZE` is "the game won't let go, boss", and an app that
+  doesn't change (one running as administrator) is reported, not
+  claimed. Every
   call is in the Debug log (kind "action": the target, the window(s)
   matched and how it went).
 - Escalation (#212): Sonnet scores each request by the rubric in
@@ -588,7 +599,8 @@ toasts.
   game window, Unity, Jarvis's own window left out); `tests/windows.rs`
   (fake claude, a fake desktop): "minimize Discord", "bring up Vibe IDE",
   two Chrome windows go back to ask, refused in a job's result turn, not
-  given to jobs, refused away from Windows. The Win32 side on a real
+  given to jobs, refused away from Windows; a reused window handle (now
+  another process's) resolves to nothing and is never acted on. The Win32 side on a real
   desktop (lists, touches nothing): `cargo test -p vibe-jarvis --lib
   desktop::win -- --ignored --nocapture` on Windows.
 - Snappy replies: `tests/snappy.rs` (fake claude, a fake voice that

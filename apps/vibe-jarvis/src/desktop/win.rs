@@ -1,12 +1,17 @@
 //! [`WindowBackend`] in plain Win32: `EnumWindows` for the list (the
 //! alt-tab rules: visible, not a tool window, not owned unless it asks
-//! for a taskbar button, not cloaked, not the shell), `ShowWindow` for the
-//! actions, and the foreground dance for `bring_up`: Windows only lets the
-//! app the user is in hand the foreground over, so a tray app first tries
-//! `SetForegroundWindow`, then attaches its input to the foreground
-//! window's thread (`AttachThreadInput`) and tries again, then sends a
-//! lone synthetic ALT key-up (which counts as our input, and presses
-//! nothing in any app) and tries once more; if Windows still refuses, the
+//! for a taskbar button, not cloaked, not the shell), `ShowWindowAsync`
+//! for the actions (posted, so a hung app never holds this thread; one
+//! `IsHungAppWindow` reports isn't touched at all), and the foreground
+//! dance for `bring_up`: Windows only lets the app the user is in hand
+//! the foreground over, so a tray app first tries `SetForegroundWindow`,
+//! then attaches its input to the foreground window's thread
+//! (`AttachThreadInput`, not when that one is hung) and tries again, then
+//! sends a lone synthetic ALT key-up (which counts as our input, and
+//! presses nothing in any app; if the user is physically holding ALT at
+//! that instant, it counts as letting go of it) and tries once more; the
+//! z-order move is `SetWindowPos(SWP_ASYNCWINDOWPOS)`. If Windows still
+//! refuses, the
 //! window's taskbar button flashes (`FlashWindowEx`) and the result says
 //! so. Every action is checked afterwards: a full-screen game that stays
 //! in front after `SW_MINIMIZE` is reported as such, not as done.
@@ -28,12 +33,13 @@ use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
     INPUT, INPUT_KEYBOARD, KEYBDINPUT, KEYEVENTF_KEYUP, SendInput, VK_MENU,
 };
 use windows_sys::Win32::UI::WindowsAndMessaging::{
-    BringWindowToTop, EnumWindows, FLASHW_ALL, FLASHW_TIMERNOFG, FLASHWINFO, FlashWindowEx,
-    GW_OWNER, GWL_EXSTYLE, GWL_STYLE, GetClassNameW, GetForegroundWindow, GetShellWindow,
-    GetWindow, GetWindowLongW, GetWindowPlacement, GetWindowRect, GetWindowTextLengthW,
-    GetWindowTextW, GetWindowThreadProcessId, IsIconic, IsWindow, IsWindowVisible, IsZoomed, MSG,
-    PM_NOREMOVE, PeekMessageW, SW_MAXIMIZE, SW_MINIMIZE, SW_RESTORE, SetForegroundWindow,
-    ShowWindow, WINDOWPLACEMENT, WS_CAPTION, WS_EX_APPWINDOW, WS_EX_TOOLWINDOW,
+    EnumWindows, FLASHW_ALL, FLASHW_TIMERNOFG, FLASHWINFO, FlashWindowEx, GW_OWNER, GWL_EXSTYLE,
+    GWL_STYLE, GetClassNameW, GetForegroundWindow, GetShellWindow, GetWindow, GetWindowLongW,
+    GetWindowPlacement, GetWindowRect, GetWindowTextLengthW, GetWindowTextW,
+    GetWindowThreadProcessId, HWND_TOP, IsHungAppWindow, IsIconic, IsWindow, IsWindowVisible,
+    IsZoomed, MSG, PM_NOREMOVE, PeekMessageW, SW_MAXIMIZE, SW_MINIMIZE, SW_RESTORE,
+    SWP_ASYNCWINDOWPOS, SWP_NOMOVE, SWP_NOSIZE, SetForegroundWindow, SetWindowPos, ShowWindowAsync,
+    WINDOWPLACEMENT, WS_CAPTION, WS_EX_APPWINDOW, WS_EX_TOOLWINDOW,
 };
 
 use super::{Action, Outcome, Shown, WindowBackend, WindowInfo};
@@ -242,9 +248,21 @@ unsafe fn force_foreground(hwnd: HWND) -> bool {
         } else {
             GetWindowThreadProcessId(front, std::ptr::null_mut())
         };
-        let attached =
-            front_thread != 0 && front_thread != me && AttachThreadInput(me, front_thread, 1) != 0;
-        BringWindowToTop(hwnd);
+        // Not onto a hung foreground thread (that could wait on it).
+        let attached = front_thread != 0
+            && front_thread != me
+            && IsHungAppWindow(front) == 0
+            && AttachThreadInput(me, front_thread, 1) != 0;
+        // To the top of the z-order, without waiting on its thread.
+        SetWindowPos(
+            hwnd,
+            HWND_TOP,
+            0,
+            0,
+            0,
+            0,
+            SWP_NOMOVE | SWP_NOSIZE | SWP_ASYNCWINDOWPOS,
+        );
         SetForegroundWindow(hwnd);
         if attached {
             AttachThreadInput(me, front_thread, 0);
@@ -307,19 +325,29 @@ impl WindowBackend for Win32 {
             .collect())
     }
 
-    fn act(&self, id: u64, action: Action) -> Result<Outcome, String> {
+    fn act(&self, id: u64, pid: u32, action: Action) -> Result<Outcome, String> {
         let hwnd = hwnd_of(id);
         // SAFETY: plain Win32 calls on a window handle (a stale one fails
-        // IsWindow and is reported gone).
+        // IsWindow, a reused one the process check: both reported gone,
+        // untouched). Only the async calls touch it, so a hung app can't
+        // hold this thread.
         unsafe {
             if IsWindow(hwnd) == 0 {
                 return Ok(Outcome::Gone);
+            }
+            let mut owner = 0u32;
+            GetWindowThreadProcessId(hwnd, &mut owner);
+            if owner != pid {
+                return Ok(Outcome::Gone);
+            }
+            if IsHungAppWindow(hwnd) != 0 {
+                return Ok(Outcome::Hung);
             }
             let was_min = IsIconic(hwnd) != 0;
             let was_max = IsZoomed(hwnd) != 0;
             let outcome = match action {
                 Action::Minimize => {
-                    ShowWindow(hwnd, SW_MINIMIZE);
+                    ShowWindowAsync(hwnd, SW_MINIMIZE);
                     std::thread::sleep(LET_GO);
                     if IsWindow(hwnd) == 0 {
                         Outcome::Gone
@@ -332,7 +360,7 @@ impl WindowBackend for Win32 {
                     }
                 }
                 Action::Restore => {
-                    ShowWindow(hwnd, SW_RESTORE);
+                    ShowWindowAsync(hwnd, SW_RESTORE);
                     std::thread::sleep(SETTLE);
                     let changed = (was_min && IsIconic(hwnd) == 0)
                         || (!was_min && was_max && IsZoomed(hwnd) == 0);
@@ -343,7 +371,7 @@ impl WindowBackend for Win32 {
                     }
                 }
                 Action::Maximize => {
-                    ShowWindow(hwnd, SW_MAXIMIZE);
+                    ShowWindowAsync(hwnd, SW_MAXIMIZE);
                     std::thread::sleep(SETTLE);
                     if IsZoomed(hwnd) != 0 {
                         Outcome::Done
@@ -353,7 +381,7 @@ impl WindowBackend for Win32 {
                 }
                 Action::BringUp => {
                     if was_min {
-                        ShowWindow(hwnd, SW_RESTORE);
+                        ShowWindowAsync(hwnd, SW_RESTORE);
                     }
                     let front = force_foreground(hwnd);
                     std::thread::sleep(SETTLE);
