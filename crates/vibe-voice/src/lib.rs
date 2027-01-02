@@ -25,6 +25,8 @@ mod cpal_source;
 pub mod dsp;
 pub mod elevenlabs;
 mod error;
+#[cfg(feature = "tts")]
+pub mod g2p;
 pub mod job;
 #[cfg(feature = "streaming")]
 pub mod kws;

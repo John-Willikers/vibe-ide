@@ -1046,6 +1046,12 @@ fn render_voice(state: &PanelState, center: &Entity<JarvisCenter>, cx: &App) -> 
             .label(label)
             .disabled(!on || options.is_empty())
             .dropdown_menu(move |menu: PopupMenu, _, _| {
+                // Kokoro's 28 voices: a scrolling list, not a wall.
+                let menu = if options.len() > 12 {
+                    menu.scrollable(true).max_h(px(380.))
+                } else {
+                    menu
+                };
                 options.iter().fold(menu, |menu, (oid, olabel)| {
                     let apply = apply.clone();
                     let send = send.clone();
@@ -1077,28 +1083,15 @@ fn render_voice(state: &PanelState, center: &Entity<JarvisCenter>, cx: &App) -> 
             }),
         )
     };
-    let default_voice = v
-        .voices
-        .first()
-        .map(|o| format!("{} (default)", o.label))
-        .unwrap_or_else(|| "Default".into());
     let voice = {
         let base = s.clone();
-        let mut options = vec![(String::new(), default_voice.clone())];
-        options.extend(v.voices.iter().map(|o| (o.id.clone(), o.label.clone())));
+        let (options, current, label) =
+            logic::voice_menu(&v.voices, &s.voice, !logic::is_elevenlabs(&s));
         menu(
             "jarvis-voice-voice",
-            logic::option_label(
-                &v.voices,
-                &s.voice,
-                if s.voice.is_empty() {
-                    &default_voice
-                } else {
-                    &s.voice
-                },
-            ),
+            label,
             options,
-            s.voice.clone(),
+            current,
             std::rc::Rc::new(move |id| VoiceSettings {
                 voice: id,
                 ..base.clone()

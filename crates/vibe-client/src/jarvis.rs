@@ -530,6 +530,10 @@ pub struct VoiceSettings {
     /// The ElevenLabs cloud voice's key and model (used when `engine` is
     /// [`ELEVENLABS_TTS_ENGINE`]).
     pub elevenlabs: ElevenLabsSettings,
+    /// Which defaults these were saved under ([`Self::DEFAULTS`]); 0 (the
+    /// key missing) is a file from before it, see [`Self::upgraded`].
+    #[serde(default)]
+    pub defaults: u32,
 }
 
 /// The ElevenLabs engine's id.
@@ -571,9 +575,10 @@ impl Default for VoiceSettings {
             enabled: true,
             engine: LOCAL_TTS_ENGINE.into(),
             voice: String::new(),
-            speed: 1.0,
+            speed: Self::DEFAULT_SPEED,
             output_device: String::new(),
             elevenlabs: ElevenLabsSettings::default(),
+            defaults: Self::DEFAULTS,
         }
     }
 }
@@ -614,13 +619,34 @@ impl VoiceSettings {
     /// Slowest and fastest speed.
     pub const SPEEDS: (f32, f32) = (0.5, 2.0);
 
-    /// `speed` kept in [`SPEEDS`](Self::SPEEDS) (and 1.0 when not a number).
+    /// The speed out of the box: a touch quicker than Kokoro's own pace
+    /// (the user found 1.0 slow; still clear through Whisper up to 1.3).
+    pub const DEFAULT_SPEED: f32 = 1.2;
+
+    /// The defaults' generation these settings were made under
+    /// ([`Self::defaults`]): 1 is the 1.2× speed.
+    pub const DEFAULTS: u32 = 1;
+
+    /// `speed` kept in [`SPEEDS`](Self::SPEEDS) (and the default when not
+    /// a number).
     pub fn clamped_speed(&self) -> f32 {
         if self.speed.is_finite() {
             self.speed.clamp(Self::SPEEDS.0, Self::SPEEDS.1)
         } else {
-            1.0
+            Self::DEFAULT_SPEED
         }
+    }
+
+    /// Settings read from a file saved under older defaults, brought up
+    /// to date: a speed still at the old default (1.0, saved before the
+    /// speed was ever offered as anything else) becomes the new one. A
+    /// speed the user picked is kept.
+    pub fn upgraded(mut self) -> Self {
+        if self.defaults < 1 && self.speed == 1.0 {
+            self.speed = Self::DEFAULT_SPEED;
+        }
+        self.defaults = Self::DEFAULTS;
+        self
     }
 }
 
