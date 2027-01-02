@@ -172,14 +172,21 @@ toasts.
   pipe as `Event::Follow` (an `OpenProject` with `plan_thread` /
   `session_plan`; older GUIs skip the event). Each GUI decides with the
   Jarvis panel header's setting (Follow, the default / notice only /
-  off; `jarvis.follow` in `gui.json`) and the user's last input in its
-  window: typed or clicked in the last 10 s, an in-app notice "Jarvis
-  started X" with Show instead of switching; already on screen, nothing.
-  A follow switches host (reconnecting), project and view like
-  `open_gui` does, but never activates, raises or un-minimizes the
-  window (only `open_gui`, the command line and "Open panel" do), and
+  off; `jarvis.follow` in `gui.json`) and what it's in the middle of:
+  used in the last 10 s (keys, clicks, the mouse), or anything a switch
+  would lose or can't be sure to land (Settings or Send feedback open,
+  the command palette, a workspace or Plan tab dialog, a draft being
+  edited, a Plan thread reply being typed, an unsent message or unsaved
+  file in another project's workspace, the Connect screen or a
+  connection under way, the target on another host) gets an in-app
+  notice "Jarvis started X" with Show instead of switching; already on
+  screen, nothing. A cross-host follow is always a notice (its Show
+  reconnects there), so "switched" means it's really on screen. A
+  follow switches project and view like `open_gui` does, but never
+  activates, raises or un-minimizes the window (only `open_gui`, the
+  command line, "Open panel" and the window tool's `bring_up` do), and
   its notice is never a system one. The GUIs answer `Request::Followed`
-  (switched / noticed / skipped, and why) within 1.5 s; the tool's result
+  (switched / noticed / skipped, and why) within 3 s; the tool's result
   then ends with "(On screen: ...)" only when one switched, so Jarvis
   says "It's up on your screen." only then. No GUI watching: nothing is
   sent, and none is started. Every follow has a Debug log line ("follow
@@ -612,11 +619,13 @@ toasts.
   `tests/dispatch.rs`: two daemons with the project, seeded issue caches:
   the list, one issue on the host with fewer sessions, an epic, a batch
   held until "do it"; `tests/follow.rs`: a fake GUI on the pipe gets
-  `Event::Follow` for `start_session`, `start_plan`, `plan_say` and
-  `start_issue_work` (an epic on its Plan tab), none on a failure, no
+  `Event::Follow` for `start_session`, `start_plan`, `plan_say`,
+  `start_issue_work` (an epic on its Plan tab) and `publish_drafts`
+  (through "do it", a fake `gh`), none on a failure, no
   GUI started when none watches, and "On screen" only after a
-  "switched" answer. The GUI's follow decision (setting × recent input,
-  already shown, a follow never raising the window) is in
+  "switched" answer. The GUI's follow decision (setting × recent input ×
+  what it would disturb, already shown, a follow never raising the
+  window) is in
   `apps/vibe-gui/src/logic/jarvis_follow.rs`'s tests;
   `scripts/jarvis-shot.sh` shoots a follow, the busy notice and its Show
   under Xvfb.
@@ -979,7 +988,9 @@ Jarvis" on the last page, or start "Vibe Jarvis" from the Start menu).
     every time; "Off" leaves the GUI alone ("skipped: Follow Jarvis is
     off"); the choice survives a restart.
 62. With the GUI on the PC's host and the session started on the server:
-    it reconnects to the server and shows the session, still without
-    coming forward.
+    a notice ("… (Show switches Vibe IDE to that host)"), no reconnect by
+    itself; Show reconnects to the server and shows the session, without
+    coming forward. Also a notice (never a switch) with Settings open, a
+    half-typed message in another project, or the New idea dialog open.
 63. With no Vibe IDE running, "start a session on vibe-ide": it starts,
     no GUI opens, and the Debug log says "skipped, no Vibe IDE watching".

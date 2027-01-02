@@ -73,9 +73,17 @@ impl Decision {
 }
 
 /// What to do with a follow, and why (for Jarvis's debug log):
-/// `since_input` is how long since the user typed or clicked in this
-/// window (`None`: not yet), `shown` whether it's on screen already.
-pub fn decide(mode: FollowMode, since_input: Option<Duration>, shown: bool) -> (Decision, String) {
+/// `since_input` is how long since the user last used this window (keys,
+/// clicks, the mouse; `None`: not yet), `shown` whether it's on screen
+/// already, `guard` why the GUI mustn't navigate away by itself now
+/// ([`Guards::reason`]: a dialog or an unsent message would be lost, the
+/// target is on another host...): then only a notice.
+pub fn decide(
+    mode: FollowMode,
+    since_input: Option<Duration>,
+    shown: bool,
+    guard: Option<&str>,
+) -> (Decision, String) {
     if mode == FollowMode::Off {
         return (Decision::Skip, "Follow Jarvis is off".into());
     }
@@ -85,12 +93,64 @@ pub fn decide(mode: FollowMode, since_input: Option<Duration>, shown: bool) -> (
     if mode == FollowMode::NoticeOnly {
         return (Decision::Notice, "set to notice only".into());
     }
+    if let Some(why) = guard {
+        return (Decision::Notice, why.to_string());
+    }
     match since_input {
         Some(d) if d < BUSY_FOR => (
             Decision::Notice,
-            format!("the user typed or clicked {} s ago", d.as_secs()),
+            format!("the user used the window {} s ago", d.as_secs()),
         ),
         _ => (Decision::Switch, String::new()),
+    }
+}
+
+/// What the GUI is in the middle of, for a follow: anything here and it
+/// only posts a notice (switching by itself would lose it, or isn't sure
+/// to land).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Guards {
+    /// Settings or Send feedback is open over the window.
+    pub overlay: Option<&'static str>,
+    /// The command palette is open.
+    pub palette: bool,
+    /// Not on a project or the project list (the Connect screen, a
+    /// connection being made or failed).
+    pub not_connected: bool,
+    /// The follow's host isn't this one (a reconnect there may fail).
+    pub other_host: bool,
+    /// The follow's project isn't the open one (the workspace goes).
+    pub other_project: bool,
+    /// Why the open workspace can't be left as is: a dialog open, a draft
+    /// being edited, a Plan thread reply being typed.
+    pub workspace_busy: Option<String>,
+    /// An unsent message in one of the open project's sessions (lost with
+    /// the workspace).
+    pub unsent: bool,
+}
+
+impl Guards {
+    /// Why not to navigate now (`None`: go ahead).
+    pub fn reason(&self) -> Option<String> {
+        if let Some(o) = self.overlay {
+            return Some(format!("{o} is open"));
+        }
+        if self.palette {
+            return Some("the command palette is open".into());
+        }
+        if self.not_connected {
+            return Some("Vibe IDE isn't on a project (Connect screen or connecting)".into());
+        }
+        if self.other_host {
+            return Some("it's on another host".into());
+        }
+        if let Some(w) = &self.workspace_busy {
+            return Some(w.clone());
+        }
+        if self.other_project && self.unsent {
+            return Some("an unsent message in the open project".into());
+        }
+        None
     }
 }
 
@@ -205,21 +265,75 @@ mod tests {
             (Off, Some(30 * S), Skip),
         ];
         for (mode, since, want) in cases {
-            assert_eq!(decide(mode, since, false).0, want, "{mode:?} {since:?}");
-        }
-        // Shown already: left be, whatever the setting.
-        for mode in FollowMode::ALL {
-            assert_eq!(decide(mode, None, true).0, Skip);
+            assert_eq!(
+                decide(mode, since, false, None).0,
+                want,
+                "{mode:?} {since:?}"
+            );
+            // Something that mustn't be lost: never a switch.
+            let guarded = decide(mode, since, false, Some("a dialog is open"));
+            let want = if want == Switch { Notice } else { want };
+            assert_eq!(guarded.0, want, "{mode:?} {since:?} guarded");
         }
         assert_eq!(
-            decide(On, Some(3 * S), false).1,
-            "the user typed or clicked 3 s ago"
+            decide(On, Some(30 * S), false, Some("Settings is open")),
+            (Notice, "Settings is open".to_string())
         );
-        assert_eq!(decide(Off, None, true).1, "Follow Jarvis is off");
-        assert_eq!(decide(On, None, true).1, "already shown");
+        // Shown already: left be, whatever the setting.
+        for mode in FollowMode::ALL {
+            assert_eq!(decide(mode, None, true, None).0, Skip);
+        }
+        assert_eq!(
+            decide(On, Some(3 * S), false, None).1,
+            "the user used the window 3 s ago"
+        );
+        assert_eq!(decide(Off, None, true, None).1, "Follow Jarvis is off");
+        assert_eq!(decide(On, None, true, None).1, "already shown");
         assert_eq!(Switch.outcome(), FollowOutcome::Switched);
         assert_eq!(Notice.outcome(), FollowOutcome::Noticed);
         assert_eq!(Skip.outcome(), FollowOutcome::Skipped);
+    }
+
+    #[test]
+    fn guards_say_why_not_to_navigate() {
+        assert_eq!(Guards::default().reason(), None);
+        let g = |f: fn(&mut Guards)| {
+            let mut x = Guards::default();
+            f(&mut x);
+            x.reason()
+        };
+        assert_eq!(
+            g(|x| x.overlay = Some("Settings")).as_deref(),
+            Some("Settings is open")
+        );
+        assert_eq!(
+            g(|x| x.overlay = Some("Send feedback")).as_deref(),
+            Some("Send feedback is open")
+        );
+        assert!(g(|x| x.palette = true).is_some());
+        assert!(
+            g(|x| x.not_connected = true)
+                .unwrap()
+                .contains("Connect screen")
+        );
+        assert_eq!(
+            g(|x| x.other_host = true).as_deref(),
+            Some("it's on another host")
+        );
+        assert_eq!(
+            g(|x| x.workspace_busy = Some("a dialog is open".into())).as_deref(),
+            Some("a dialog is open")
+        );
+        // An unsent message only matters when the workspace would go.
+        assert_eq!(g(|x| x.unsent = true), None);
+        assert!(
+            g(|x| {
+                x.unsent = true;
+                x.other_project = true;
+            })
+            .is_some()
+        );
+        assert_eq!(g(|x| x.other_project = true), None);
     }
 
     #[test]

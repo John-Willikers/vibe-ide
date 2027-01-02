@@ -2136,8 +2136,9 @@ impl VibeApp {
     }
 
     /// Jarvis started something (`f`): show it, post a notice with Show,
-    /// or leave it, per "Follow Jarvis" and the user's last input here;
-    /// the window never comes forward for it. Jarvis hears what was done.
+    /// or leave it, per "Follow Jarvis", the user's last input here and
+    /// what switching would lose ([`Self::follow_guards`]); the window
+    /// never comes forward for it. Jarvis hears what was done.
     fn follow_jarvis(
         &mut self,
         f: vibe_client::jarvis::Follow,
@@ -2146,7 +2147,14 @@ impl VibeApp {
     ) {
         let mode = app_settings::get(cx).jarvis.follow;
         let shown = self.shows(&f.open, cx);
-        let (decision, why) = follow_rules::decide(mode, crate::presence::since_app_input(), shown);
+        let guards = self.follow_guards(&f.open, cx);
+        let guard = guards.reason();
+        let (decision, why) = follow_rules::decide(
+            mode,
+            crate::presence::since_app_input(),
+            shown,
+            guard.as_deref(),
+        );
         log::info!(
             "jarvis: follow {} ({:?}): {decision:?}{}",
             f.what,
@@ -2161,7 +2169,7 @@ impl VibeApp {
             follow_rules::Decision::Switch => {
                 self.open_from_jarvis(f.open.clone(), OpenSource::Follow, window, cx)
             }
-            follow_rules::Decision::Notice => self.follow_notice(&f, window, cx),
+            follow_rules::Decision::Notice => self.follow_notice(&f, guards.other_host, window, cx),
             follow_rules::Decision::Skip => {}
         }
         let here = self.target_choice().map(|c| c.presence_key());
@@ -2170,11 +2178,40 @@ impl VibeApp {
             .update(cx, |j, _| j.followed(f.id, decision.outcome(), gui, why));
     }
 
+    /// What a follow to `open` would disturb now (see
+    /// [`follow_rules::Guards`]).
+    fn follow_guards(&self, open: &OpenProject, cx: &App) -> follow_rules::Guards {
+        let here = self.target_choice().map(|c| c.presence_key());
+        let connected = matches!(self.link, Link::Up)
+            && matches!(self.screen, Screen::ProjectList | Screen::Workspace(_));
+        let ws = self.workspace();
+        let other_project = ws
+            .as_ref()
+            .is_some_and(|w| w.read(cx).project().id != open.project);
+        follow_rules::Guards {
+            overlay: if self.settings.is_some() {
+                Some("Settings")
+            } else if self.feedback_open {
+                Some("Send feedback")
+            } else {
+                None
+            },
+            palette: self.palette.is_some(),
+            not_connected: !connected,
+            other_host: !open.host.is_empty() && here.as_deref() != Some(open.host.as_str()),
+            other_project,
+            workspace_busy: ws.as_ref().and_then(|w| w.read(cx).busy_reason(cx)),
+            unsent: ws.as_ref().is_some_and(|w| w.read(cx).has_unsent(cx)),
+        }
+    }
+
     /// "Jarvis started X — Show": an in-app notice (never a system one:
-    /// clicking that would bring the window forward).
+    /// clicking that would bring the window forward). `other_host`: Show
+    /// switches Vibe IDE to that host (it says so).
     fn follow_notice(
         &mut self,
         f: &vibe_client::jarvis::Follow,
+        other_host: bool,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
@@ -2194,7 +2231,14 @@ impl VibeApp {
         let toast = Notification::new()
             .with_type(gpui_component::notification::NotificationType::Info)
             .id1::<JarvisFollowToast>(key)
-            .message(follow_rules::notice_text(&f.what))
+            .message(if other_host {
+                format!(
+                    "{} (Show switches Vibe IDE to that host)",
+                    follow_rules::notice_text(&f.what)
+                )
+            } else {
+                follow_rules::notice_text(&f.what)
+            })
             .action(move |_, _, cx| {
                 let app = app.clone();
                 let open = open.clone();

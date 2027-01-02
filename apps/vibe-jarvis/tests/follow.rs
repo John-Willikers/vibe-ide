@@ -354,3 +354,145 @@ async fn issue_work_shows_its_session_and_an_epic_its_plan_tab() {
     assert!(err, "{text}");
     no_follow(&mut follows).await;
 }
+
+fn confirmation_in(text: &str) -> String {
+    let at = text.find("confirm with id \"").expect("a confirmation id") + 17;
+    text[at..].split('"').next().unwrap().to_string()
+}
+
+fn draft(title: &str) -> vibe_proto::IssueDraft {
+    vibe_proto::IssueDraft {
+        id: String::new(),
+        parent: None,
+        size: vibe_proto::DraftSize::Feature,
+        title: title.into(),
+        body: "## Why\nBecause.\n\n## Tasks\n- [ ] Do it".into(),
+        labels: vec![],
+        blocked_by: vec![],
+        order: 0,
+        issue_number: None,
+        issue_url: None,
+        dirty: false,
+        updated_at: 0,
+    }
+}
+
+/// A fake `gh` in `dir`: creating an issue answers #7, every other call
+/// prints `{}`; with `<dir>/fail` there, every call fails. Returns the
+/// `PATH` with it first.
+fn fake_gh(dir: &Path) -> std::ffi::OsString {
+    use std::os::unix::fs::PermissionsExt;
+    std::fs::create_dir_all(dir).unwrap();
+    let gh = dir.join("gh");
+    let script = format!(
+        r#"#!/bin/sh
+[ -f '{fail}' ] && {{ echo "fake gh: GitHub is down" >&2; exit 1; }}
+case "$*" in
+  *"-X POST"*"/issues"*) cat >/dev/null; echo '{{"number": 7, "id": 70, "html_url": "https://github.com/me/demo-app/issues/7"}}' ;;
+  *) cat >/dev/null 2>&1; echo '{{}}' ;;
+esac
+"#,
+        fail = dir.join("fail").display()
+    );
+    std::fs::write(&gh, script).unwrap();
+    std::fs::set_permissions(&gh, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let mut path = dir.as_os_str().to_os_string();
+    path.push(":");
+    path.push(std::env::var_os("PATH").unwrap_or_default());
+    path
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn published_drafts_show_their_plan_thread() {
+    setup_env();
+    let tmp = tempfile::tempdir().unwrap();
+    let state = daemon_with_echo_agent(&tmp.path().join("srv"));
+    let bin = tmp.path().join("bin");
+    let _daemon = Daemon::start_with_path(&state, Some(fake_gh(&bin))).await;
+    let cfg = app_config(tmp.path(), vec![local_host("box", "server-1", &state)]);
+    let endpoint = cfg.endpoint.clone();
+    let (jarvis, _ui) = start_app(cfg).await;
+    all_up(&jarvis).await;
+    let slot = jarvis.pool.find(Some("box")).unwrap().remove(0);
+    let r = slot
+        .request(ClientMsg::CreateProject {
+            name: "demo-app".into(),
+        })
+        .await
+        .unwrap();
+    let ServerMsg::ProjectOpened(project) = r else {
+        panic!("{r:?}")
+    };
+    // A GitHub remote (never reached: gh is the fake one).
+    let git = std::process::Command::new("git")
+        .arg("-C")
+        .arg(&project.path)
+        .args([
+            "remote",
+            "add",
+            "origin",
+            "https://github.com/me/demo-app.git",
+        ])
+        .status()
+        .unwrap();
+    assert!(git.success());
+    let answer = Arc::new(Mutex::new(Some(FollowOutcome::Switched)));
+    let mut follows = fake_gui(&endpoint, answer).await;
+    wait_for("the GUI watching", || jarvis.hub.watchers() > 0).await;
+
+    let (text, err) = brain_tool(&jarvis, plan::START_PLAN, json!({"project": "demo-app"})).await;
+    assert!(!err, "{text}");
+    let tid = next_follow(&mut follows)
+        .await
+        .open
+        .plan_thread
+        .expect("a thread");
+    let r = slot
+        .request(ClientMsg::SaveDraft {
+            thread_id: tid.clone(),
+            draft: draft("Tray menu"),
+        })
+        .await
+        .unwrap();
+    assert!(matches!(r, ServerMsg::Plan(_)), "{r:?}");
+
+    // Read back (nothing shown yet), then "do it": on GitHub, and its
+    // thread is shown.
+    let (text, _) = brain_tool(&jarvis, plan::PUBLISH_DRAFTS, json!({})).await;
+    assert!(text.starts_with("NOT DONE YET"), "{text}");
+    no_follow(&mut follows).await;
+    let id = confirmation_in(&text);
+    let (text, _) = jarvis
+        .ask_heard(&format!(r#"do it || tool confirm {{"id": "{id}"}}"#))
+        .await;
+    assert!(
+        text.starts_with("confirm said: On GitHub now: #7"),
+        "{text}"
+    );
+    assert!(text.contains(ON_SCREEN), "{text}");
+    let f = next_follow(&mut follows).await;
+    assert_eq!(f.open.plan_thread.as_deref(), Some(tid.as_str()));
+    assert_eq!(f.open.project, project.id);
+    assert!(follow_logged(&jarvis, "follow publish_drafts: switched"));
+
+    // A publish that fails shows nothing.
+    let r = slot
+        .request(ClientMsg::SaveDraft {
+            thread_id: tid.clone(),
+            draft: draft("Tray icon"),
+        })
+        .await
+        .unwrap();
+    assert!(matches!(r, ServerMsg::Plan(_)), "{r:?}");
+    std::fs::write(bin.join("fail"), "").unwrap();
+    let (text, _) = brain_tool(&jarvis, plan::PUBLISH_DRAFTS, json!({})).await;
+    let id = confirmation_in(&text);
+    let (text, _) = jarvis
+        .ask_heard(&format!(r#"do it || tool confirm {{"id": "{id}"}}"#))
+        .await;
+    assert!(
+        text.starts_with("confirm said (error): The publish failed:"),
+        "{text}"
+    );
+    no_follow(&mut follows).await;
+}

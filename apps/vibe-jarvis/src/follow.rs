@@ -24,8 +24,9 @@ use vibe_client::jarvis::{DebugKind, FollowOutcome, OpenProject};
 
 use crate::hub::Hub;
 
-/// How long a follow waits for the GUIs' answers.
-pub const FOLLOW_WAIT: Duration = Duration::from_millis(1500);
+/// How long a follow waits for the GUIs' answers (they answer in
+/// milliseconds; only an older GUI, which never does, costs the wait).
+pub const FOLLOW_WAIT: Duration = Duration::from_secs(3);
 
 /// One GUI's answer.
 #[derive(Debug, Clone, PartialEq, Eq)]

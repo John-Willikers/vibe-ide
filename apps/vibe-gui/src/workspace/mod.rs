@@ -699,6 +699,29 @@ impl Workspace {
         self.plan.update(cx, |p, cx| p.select(full, cx));
     }
 
+    /// Why a Jarvis follow mustn't move this workspace by itself (a dialog
+    /// open, a draft being edited, a Plan thread reply being typed).
+    pub fn busy_reason(&self, cx: &gpui::App) -> Option<String> {
+        if self.dialog.is_some() {
+            return Some("a dialog is open in Vibe IDE".into());
+        }
+        self.plan.read(cx).busy_reason(cx)
+    }
+
+    /// Something only this workspace holds: an unsent message in a
+    /// session's chat, an unsaved file (lost if it's replaced).
+    pub fn has_unsent(&self, cx: &gpui::App) -> bool {
+        self.open_files.iter().any(|f| f.dirty)
+            || self.session_views.values().any(|v| {
+                v.read(cx)
+                    .chat()
+                    .read(cx)
+                    .composer()
+                    .read(cx)
+                    .has_content(cx)
+            })
+    }
+
     /// What is on screen (for "already shown"): the host is the app's.
     pub fn showing<'a>(&'a self, cx: &'a gpui::App) -> logic::jarvis_follow::Showing<'a> {
         let plan_tab = match &self.center {

@@ -463,8 +463,6 @@ impl PlanView {
         .detach();
     }
 
-    /// Show Plan thread `id`: its chat in the middle, its drafts on the
-    /// right.
     /// Select Plan thread `id` (Jarvis started or talked to it).
     pub fn select(&mut self, id: String, cx: &mut Context<Self>) {
         self.select_thread(id, cx);
@@ -475,6 +473,31 @@ impl PlanView {
         self.selected.as_deref()
     }
 
+    /// Why a Jarvis follow mustn't change what this tab shows (a dialog,
+    /// a draft being edited, a reply being typed: switching threads or
+    /// leaving the project would lose it).
+    pub fn busy_reason(&self, cx: &gpui::App) -> Option<String> {
+        if self.new_idea.is_some() {
+            return Some("the New idea dialog is open".into());
+        }
+        if self.editor.is_some() {
+            return Some("a draft is being edited".into());
+        }
+        if self.ending.is_some() || self.page.is_some() {
+            return Some("a dialog is open in the Plan tab".into());
+        }
+        if self
+            .chats
+            .values()
+            .any(|c| c.read(cx).composer().read(cx).has_content(cx))
+        {
+            return Some("a Plan thread reply is being typed".into());
+        }
+        None
+    }
+
+    /// Show Plan thread `id`: its chat in the middle, its drafts on the
+    /// right.
     fn select_thread(&mut self, id: String, cx: &mut Context<Self>) {
         if self.selected.as_deref() != Some(id.as_str()) {
             self.editor = None;
