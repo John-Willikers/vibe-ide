@@ -92,6 +92,8 @@ vibe-client.workspace = true
 # text, the default provider): needs cmake and a C/C++ toolchain. `cloud`:
 # live dictation over a WebSocket (OpenRouter's Realtime API).
 vibe-voice = { path = "../../crates/vibe-voice", features = ["cloud"] }
+# PDF pages in the chat (tool results that read a PDF): pure Rust.
+hayro = "=0.10.0"
 
 # Windows: point stdout/stderr at the log file or the parent console
 # (src/logging.rs). Already in the tree via tokio/gpui.

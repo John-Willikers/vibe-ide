@@ -376,12 +376,22 @@ impl Workspace {
         cx.notify();
     }
 
-    /// "Open as page" on a chat answer of session `sid`: its Markdown
-    /// through the page kit, in the one shared page view.
-    pub(super) fn open_answer_page(&mut self, sid: String, md: String, cx: &mut Context<Self>) {
+    /// "Open as page" on a chat answer of session `sid` (its Markdown
+    /// through the page kit), or a tool call's media preview: in the one
+    /// shared page view.
+    pub(super) fn open_answer_page(
+        &mut self,
+        sid: String,
+        page: crate::chat::PageSource,
+        cx: &mut Context<Self>,
+    ) {
         self.follow_user_moved(None, cx);
-        let html =
-            crate::logic::files::markdown_page(&md, &crate::html_view::theme_from(cx.theme()));
+        let html = match page {
+            crate::chat::PageSource::Markdown(md) => {
+                crate::logic::files::markdown_page(&md, &crate::html_view::theme_from(cx.theme()))
+            }
+            crate::chat::PageSource::Html(html) => html,
+        };
         if let Some(page) = self.answer_page.clone() {
             page.update(cx, |p, cx| p.set_html(&html, cx));
             self.center = Center::Page(sid);

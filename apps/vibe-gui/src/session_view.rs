@@ -57,7 +57,7 @@ pub enum SessionViewEvent {
     /// Show an error toast.
     Error(String),
     /// Show a chat answer's Markdown as a page (session id, Markdown).
-    OpenPage(String, String),
+    OpenPage(String, crate::chat::PageSource),
 }
 
 pub struct SessionView {

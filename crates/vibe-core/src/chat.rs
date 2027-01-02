@@ -914,8 +914,8 @@ fn tail(s: &str, max: usize) -> String {
     s[start..].to_string()
 }
 
-/// One line of `chat.jsonl`. Image bytes are taken out of the event and
-/// kept base64-encoded in `images` (JSON has no bytes).
+/// One line of `chat.jsonl`. Image and tool media bytes are taken out of
+/// the event and kept base64-encoded in `images` (JSON has no bytes).
 #[derive(Serialize, Deserialize)]
 struct LogLine {
     seq: u64,
@@ -927,12 +927,20 @@ struct LogLine {
 impl LogLine {
     fn new(seq: u64, mut event: ChatEvent) -> Self {
         let mut images = Vec::new();
-        if let ChatEvent::UserMessage { blocks, .. } = &mut event {
-            for b in blocks {
-                if let ContentBlock::Image { data, .. } = b {
-                    images.push(base64_encode(&std::mem::take(data)));
+        match &mut event {
+            ChatEvent::UserMessage { blocks, .. } => {
+                for b in blocks {
+                    if let ContentBlock::Image { data, .. } = b {
+                        images.push(base64_encode(&std::mem::take(data)));
+                    }
                 }
             }
+            ChatEvent::ToolResult { media, .. } => {
+                for m in media {
+                    images.push(base64_encode(&std::mem::take(&mut m.data)));
+                }
+            }
+            _ => {}
         }
         Self { seq, event, images }
     }
@@ -948,15 +956,25 @@ impl LogLine {
             mut event,
             images,
         } = self;
-        if let ChatEvent::UserMessage { blocks, .. } = &mut event {
-            let mut images = images.into_iter();
-            for b in blocks {
-                if let ContentBlock::Image { data, .. } = b
-                    && let Some(i) = images.next()
-                {
-                    *data = base64_decode(&i).unwrap_or_default();
+        let mut images = images.into_iter();
+        match &mut event {
+            ChatEvent::UserMessage { blocks, .. } => {
+                for b in blocks {
+                    if let ContentBlock::Image { data, .. } = b
+                        && let Some(i) = images.next()
+                    {
+                        *data = base64_decode(&i).unwrap_or_default();
+                    }
                 }
             }
+            ChatEvent::ToolResult { media, .. } => {
+                for m in media {
+                    if let Some(i) = images.next() {
+                        m.data = base64_decode(&i).unwrap_or_default();
+                    }
+                }
+            }
+            _ => {}
         }
         ChatEntry { seq, event }
     }
@@ -1101,7 +1119,11 @@ fn approx_size(e: &ChatEvent) -> usize {
             .sum(),
         ChatEvent::TextDelta { text, .. } | ChatEvent::ThinkingDelta { text, .. } => text.len(),
         ChatEvent::ToolUse { input_json, .. } => input_json.len(),
-        ChatEvent::ToolResult { content_text, .. } => content_text.len(),
+        ChatEvent::ToolResult {
+            content_text,
+            media,
+            ..
+        } => content_text.len() + media.iter().map(|m| m.data.len()).sum::<usize>(),
         ChatEvent::TurnResult(r) => r.text.len(),
         ChatEvent::Error { message } => message.len(),
         ChatEvent::Status { text }
@@ -1262,6 +1284,34 @@ mod tests {
         assert!(!more);
         assert_eq!(page.len(), 1);
         assert_eq!(log.history(Some(1), 10).unwrap(), (vec![], false));
+    }
+
+    #[test]
+    fn tool_media_survive_the_log_as_base64() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("s/chat.jsonl");
+        let mut log = ChatLog::new(path.clone());
+        let media = |t: &str, d: &[u8]| vibe_proto::ToolMedia {
+            media_type: t.into(),
+            name: "a.png".into(),
+            data: d.to_vec(),
+        };
+        let result = ChatEvent::ToolResult {
+            tool_use_id: "t".into(),
+            is_error: false,
+            content_text: "[image]".into(),
+            parent_tool_use_id: None,
+            media: vec![
+                media("image/png", &[137, 80, 78, 71]),
+                media("application/pdf", b"%PDF"),
+            ],
+        };
+        log.append(vec![result.clone()]).unwrap();
+        let line = fs::read_to_string(&path).unwrap();
+        assert!(line.contains(&base64_encode(b"%PDF")), "{line}");
+        assert!(line.contains(r#""data":[]"#), "bytes not inline: {line}");
+        let (page, _) = ChatLog::new(path).history(None, 10).unwrap();
+        assert_eq!(page[0].event, result);
     }
 
     #[test]

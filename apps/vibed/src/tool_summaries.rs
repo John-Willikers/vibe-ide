@@ -307,6 +307,7 @@ mod tests {
             is_error: false,
             content_text: text.into(),
             parent_tool_use_id: None,
+            media: Vec::new(),
         }
     }
     fn turn() -> ChatEvent {

@@ -1476,6 +1476,11 @@ fn server_samples() -> Vec<ServerMsg> {
             is_error: false,
             content_text: "ok".into(),
             parent_tool_use_id: None,
+            media: vec![vibe_proto::ToolMedia {
+                media_type: "image/png".into(),
+                name: "a.png".into(),
+                data: vec![137, 80, 78, 71, 0, 255],
+            }],
         },
         ChatEvent::AssistantEnd { id: "msg_1".into() },
         ChatEvent::TurnResult(TurnResult {
@@ -3046,8 +3051,8 @@ fn version_check() {
 }
 
 #[test]
-fn protocol_version_is_66() {
-    assert_eq!(PROTOCOL_VERSION, 66);
+fn protocol_version_is_67() {
+    assert_eq!(PROTOCOL_VERSION, 67);
 }
 
 /// A preview of a picked-up PR that's behind origin, and the pull that

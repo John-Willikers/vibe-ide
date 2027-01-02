@@ -18,11 +18,14 @@ use gpui_kit_assets::IconName as Lucide;
 
 use super::ChatView;
 use super::ChatViewEvent;
+use super::PageSource;
 use super::logic::{self, RenderStyle, ThinkingLook};
+use super::media::{self, Picture, Prepared};
 use super::model::{
     AgentState, AssistantMsg, Part, Row, ToolCall, Transcript, TurnFooter, UserMsg,
 };
 use super::tools::{self, ToolKind};
+use super::view::MediaSlot;
 use crate::workspace::mono;
 
 /// Width of the conversation column.
@@ -285,7 +288,7 @@ impl ChatView {
                             .message(&mid)
                             .and_then(|m| m.page_markdown());
                         if let Some(md) = md {
-                            cx.emit(ChatViewEvent::OpenPage(md))
+                            cx.emit(ChatViewEvent::OpenPage(PageSource::Markdown(md)))
                         }
                     })),
             )
@@ -549,6 +552,7 @@ impl ChatView {
     ) -> AnyElement {
         let s = self.summary(call);
         let (status, status_tip) = self.tool_status(t, call, s.kind, cx);
+        let media = self.render_media(call, cx);
         let theme = cx.theme();
         let key: SharedString = format!("tool:{}", call.id).into();
         let open = self.expanded.contains(&key);
@@ -631,7 +635,11 @@ impl ChatView {
                         })
                         .child(status),
                 );
-        let mut col = v_flex().w_full().min_w_0().child(line);
+        let mut col = v_flex()
+            .w_full()
+            .min_w_0()
+            .child(line)
+            .children(media.map(|m| div().ml_6().py_1().child(m)));
         if open {
             col = col.child(
                 div()
@@ -656,6 +664,7 @@ impl ChatView {
     ) -> AnyElement {
         let s = self.summary(call);
         let (status, status_tip) = self.tool_status(t, call, s.kind, cx);
+        let media = self.render_media(call, cx);
         let theme = cx.theme();
         let key: SharedString = format!("tool:{}", call.id).into();
         let open = self.expanded.contains(&key);
@@ -763,7 +772,8 @@ impl ChatView {
             .border_1()
             .border_color(theme.border)
             .bg(theme.secondary.opacity(0.35))
-            .child(header);
+            .child(header)
+            .children(media.map(|m| div().px_2p5().pb_2p5().child(m)));
         if open {
             card = card.child(self.render_tool_details(call, cx));
         }
@@ -771,6 +781,192 @@ impl ChatView {
             card = card.child(self.render_sub_thread(t, call, depth, window, cx));
         }
         card.into_any_element()
+    }
+
+    /// What the call read or returned, shown inline: pictures, PDF
+    /// pages, HTML cards. `None` when there's nothing to show.
+    fn render_media(&self, call: &ToolCall, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let result = call.result.as_ref()?;
+        let shown: Vec<_> = result
+            .media
+            .iter()
+            .enumerate()
+            .filter(|(_, m)| media::kind(&m.media_type).is_some())
+            .collect();
+        if shown.is_empty() {
+            return None;
+        }
+        let slots: Vec<_> = shown
+            .iter()
+            .map(|(ix, m)| (*m, self.media_slot(&call.id, *ix, m, call.row, cx)))
+            .collect();
+        let name = |m: &vibe_proto::ToolMedia| -> String {
+            if m.name.is_empty() {
+                "Tool result".into()
+            } else {
+                m.name.clone()
+            }
+        };
+        // A click on any picture opens all of this result's pictures.
+        let all: Vec<Picture> = slots
+            .iter()
+            .flat_map(|(_, s)| match s {
+                MediaSlot::Ready(p, _) => match &**p {
+                    Prepared::Picture(p) => vec![p.clone()],
+                    Prepared::Pdf { pages, .. } => pages.clone(),
+                    Prepared::Html { .. } => vec![],
+                },
+                _ => vec![],
+            })
+            .collect();
+        let title = name(shown[0].1);
+        let theme = cx.theme().clone();
+        let bg = crate::html_view::theme_from(&theme).bg;
+        let all = std::rc::Rc::new(all);
+        let mut row = h_flex().w_full().min_w_0().flex_wrap().gap_2();
+        for (i, (m, slot)) in slots.into_iter().enumerate() {
+            let id = format!("media-{}-{i}", call.id);
+            let picture_el = |img_: std::sync::Arc<gpui::Image>, (w, h): (f32, f32), ix: usize| {
+                let all = all.clone();
+                let title = title.clone();
+                let bg = bg.clone();
+                div()
+                    .id(SharedString::from(format!("{id}-{ix}")))
+                    .w(px(w))
+                    .h(px(h))
+                    .flex_shrink_0()
+                    .rounded_md()
+                    .overflow_hidden()
+                    .border_1()
+                    .border_color(theme.border)
+                    .bg(theme.secondary)
+                    .cursor_pointer()
+                    .tooltip(|window, cx| {
+                        gpui_component::tooltip::Tooltip::new("Open full size").build(window, cx)
+                    })
+                    .on_click(cx.listener(move |_, _, _, cx| {
+                        cx.stop_propagation();
+                        cx.emit(ChatViewEvent::OpenPage(PageSource::Html(
+                            media::gallery_page(&title, &all, &bg),
+                        )))
+                    }))
+                    .child(img(img_).size_full().object_fit(gpui::ObjectFit::Contain))
+            };
+            match slot {
+                MediaSlot::Pending => {
+                    row = row.child(
+                        h_flex()
+                            .w(px(160.))
+                            .h(px(110.))
+                            .justify_center()
+                            .rounded_md()
+                            .border_1()
+                            .border_color(theme.border)
+                            .bg(theme.secondary)
+                            .child(Spinner::new().small()),
+                    );
+                }
+                MediaSlot::Failed(e) => {
+                    row = row.child(
+                        div()
+                            .text_xs()
+                            .text_color(theme.muted_foreground)
+                            .child(format!("Can't show {}: {e}", name(m))),
+                    );
+                }
+                MediaSlot::Ready(p, images) => match &*p {
+                    Prepared::Picture(pic) => {
+                        if let Some(im) = images.first() {
+                            row = row.child(picture_el(im.clone(), pic.fit(media::MAX_H), 0));
+                        }
+                    }
+                    Prepared::Pdf { pages, total } => {
+                        let thumbs =
+                            pages
+                                .iter()
+                                .zip(images.iter())
+                                .enumerate()
+                                .map(|(ix, (pg, im))| {
+                                    picture_el(im.clone(), media::page_fit(pg), ix)
+                                        .into_any_element()
+                                });
+                        let more = total.saturating_sub(pages.len());
+                        row = row.child(
+                            v_flex()
+                                .w_full()
+                                .gap_1()
+                                .child(
+                                    h_flex()
+                                        .gap_1p5()
+                                        .text_xs()
+                                        .text_color(theme.muted_foreground)
+                                        .child(Icon::new(Lucide::FileText).xsmall())
+                                        .child(format!(
+                                            "{} · {total} page{}{}",
+                                            name(m),
+                                            if *total == 1 { "" } else { "s" },
+                                            if more > 0 {
+                                                format!(", first {} shown", pages.len())
+                                            } else {
+                                                String::new()
+                                            }
+                                        )),
+                                )
+                                .child(h_flex().gap_2().flex_wrap().children(thumbs)),
+                        );
+                    }
+                    Prepared::Html { html, size } => {
+                        let html = html.clone();
+                        row = row.child(
+                            h_flex()
+                                .gap_2()
+                                .px_2p5()
+                                .py_1p5()
+                                .rounded_md()
+                                .border_1()
+                                .border_color(theme.border)
+                                .bg(theme.secondary)
+                                .child(
+                                    Icon::new(Lucide::Globe)
+                                        .small()
+                                        .text_color(theme.muted_foreground),
+                                )
+                                .child(
+                                    v_flex()
+                                        .child(
+                                            div()
+                                                .text_sm()
+                                                .font_weight(FontWeight::MEDIUM)
+                                                .child(name(m)),
+                                        )
+                                        .child(
+                                            div()
+                                                .text_xs()
+                                                .text_color(theme.muted_foreground)
+                                                .child(format!(
+                                                    "HTML page · {}",
+                                                    crate::logic::files::size_label(*size as u64)
+                                                )),
+                                        ),
+                                )
+                                .child(
+                                    Button::new(SharedString::from(format!("{id}-open")))
+                                        .xsmall()
+                                        .outline()
+                                        .label("Open as page")
+                                        .on_click(cx.listener(move |_, _, _, cx| {
+                                            cx.stop_propagation();
+                                            cx.emit(ChatViewEvent::OpenPage(PageSource::Html(
+                                                html.to_string(),
+                                            )))
+                                        })),
+                                ),
+                        );
+                    }
+                },
+            }
+        }
+        Some(row.into_any_element())
     }
 
     /// The card's summary, computed once per tool call.

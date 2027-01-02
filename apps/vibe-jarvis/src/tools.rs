@@ -766,6 +766,7 @@ mod tests {
                 is_error: false,
                 content_text: "ok".into(),
                 parent_tool_use_id: None,
+                media: Vec::new(),
             }),
             ev(ChatEvent::AssistantStart {
                 id: "sub".into(),

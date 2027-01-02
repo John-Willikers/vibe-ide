@@ -1063,9 +1063,9 @@ impl Workspace {
                 }
             }
             SessionViewEvent::Error(msg) => this.toast_later(msg.clone(), cx),
-            SessionViewEvent::OpenPage(id, md) => {
+            SessionViewEvent::OpenPage(id, page) => {
                 if this.selected.as_deref() == Some(id.as_str()) {
-                    this.open_answer_page(id.clone(), md.clone(), cx);
+                    this.open_answer_page(id.clone(), page.clone(), cx);
                 }
             }
         })

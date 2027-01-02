@@ -129,6 +129,9 @@ impl AssistantMsg {
 pub struct ToolOutcome {
     pub is_error: bool,
     pub text: String,
+    /// What the chat shows of it besides the text (the chat can't show
+    /// some of it: see [`super::media::kind`]).
+    pub media: Arc<[vibe_proto::ToolMedia]>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -460,12 +463,14 @@ impl Transcript {
                 tool_use_id,
                 is_error,
                 content_text,
+                media,
                 ..
             } => {
                 if let Some(t) = self.tools.get_mut(&tool_use_id) {
                     t.result = Some(ToolOutcome {
                         is_error,
                         text: content_text,
+                        media: media.into(),
                     });
                     t.abandoned = false;
                     self.dirty.insert(t.row);
@@ -1049,6 +1054,7 @@ mod tests {
             is_error: err,
             content_text: "ok".into(),
             parent_tool_use_id: None,
+            media: Vec::new(),
         }
     }
     fn end(id: &str) -> ChatEvent {
