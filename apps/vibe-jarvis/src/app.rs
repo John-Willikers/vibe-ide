@@ -55,6 +55,12 @@ pub struct Config {
     /// The PC's windows, for `list_windows` / `window`
     /// ([`crate::desktop::system`]: Win32 on Windows, refused elsewhere).
     pub windows: Arc<dyn crate::desktop::WindowBackend>,
+    /// The PC's screen and input, for computer use
+    /// ([`crate::computer::system`]: Win32 on Windows, refused elsewhere).
+    pub screen: Arc<dyn crate::computer::ScreenBackend>,
+    /// Computer use's settings: the panic stop's hotkey, the step budget
+    /// (`jarvis.json`'s `computer`).
+    pub computer: crate::settings::ComputerSettings,
 }
 
 /// How long a tool call may hold the brain's turn before it goes on in
@@ -108,6 +114,10 @@ impl Config {
             acks: true,
             background_after: BACKGROUND_AFTER,
             windows: crate::desktop::system(),
+            screen: crate::computer::system(),
+            computer: crate::settings::default_path()
+                .map(|p| crate::settings::JarvisSettings::load_from(&p).computer)
+                .unwrap_or_default(),
         }
     }
 }
@@ -136,6 +146,8 @@ pub struct Jarvis {
     pub presence: crate::presence::Presence,
     /// Tool calls carrying on in the background.
     pub background: Arc<crate::background::Background>,
+    /// Computer use: the last screenshot, the step budget, the panic stop.
+    pub computer: Arc<crate::computer::Computer>,
     /// The user's turn being said as it's written (words added to it
     /// re-arm it).
     stream: std::sync::Mutex<Vec<Arc<crate::reply::Streamed>>>,
@@ -225,6 +237,10 @@ impl Jarvis {
         };
         let gists = Arc::new(crate::gists::GistStore::open(cfg.gists_dir.clone()));
         let cfg_ears = cfg.ears.clone().map(crate::ears::Ears::new);
+        let computer = Arc::new(crate::computer::Computer::new(Arc::clone(&cfg.screen)));
+        computer
+            .budget
+            .store(cfg.computer.budget(), std::sync::atomic::Ordering::SeqCst);
         let jarvis = Arc::new(Self {
             cfg,
             hub,
@@ -239,6 +255,7 @@ impl Jarvis {
             announcer,
             presence: crate::presence::Presence::new(),
             background,
+            computer,
             stream: std::sync::Mutex::new(Vec::new()),
             recheck: tokio::sync::Notify::new(),
         });
@@ -253,6 +270,11 @@ impl Jarvis {
             }));
         }
         jarvis.publish_voice();
+        // The panic stop: a global hotkey (the tray registers it).
+        jarvis
+            .hub
+            .ui()
+            .panic_hotkey(jarvis.cfg.computer.panic_hotkey.trim());
         if jarvis.cfg.acks {
             // Their audio made now: an ack plays with no wait.
             jarvis.hub.prepare_acks();
@@ -311,7 +333,11 @@ impl Jarvis {
                     .notice(&format!("Couldn't open the installer: {e}")),
             },
             Command::RecheckClaude => self.recheck.notify_one(),
-            Command::StopSpeaking => self.stop_speaking(),
+            Command::StopSpeaking => {
+                self.stop_speaking();
+                self.stop_computer("the tray's Stop");
+            }
+            Command::PanicStop => self.stop_computer("the panic hotkey"),
             Command::Listen => self.listen_now(),
             Command::Enroll => self.enroll(),
             Command::Mute(minutes) => self.mute(minutes),
@@ -504,6 +530,24 @@ impl Jarvis {
         self.hub.stop_speaking();
     }
 
+    /// The panic stop (`why`: the hotkey, "hold up", a barge-in): the
+    /// computer-use run ends now, its input not yet sent dropped, every
+    /// key and button let go; nothing more until the user's next request.
+    pub fn stop_computer(&self, why: &str) {
+        if self.computer.stop_run(why) {
+            self.hub.debug(
+                DebugKind::Action,
+                &format!("computer use stopped: {why}"),
+                "the input not yet sent was dropped; every key and button let go",
+            );
+            if why == "the panic hotkey" {
+                self.hub.stop_speaking();
+                self.hub
+                    .jarvis_said("Stopped, boss. Hands off the mouse and keyboard.");
+            }
+        }
+    }
+
     /// A typed question: into the conversation, to the brain, and the
     /// answer back (a toast and the panel).
     pub async fn ask(&self, text: &str) -> (String, bool) {
@@ -580,9 +624,17 @@ impl Jarvis {
         // A turn of the user's is running: these words go into it, no
         // waiting (the gate heard them above, so a "do it" among them is
         // weighed like any words of theirs: after the read-back only).
+        // "Hold up" / "stop" typed or said: a computer-use run stops now.
+        if crate::computer::is_stop_words(text) {
+            self.stop_computer("the user said stop");
+        }
         if self.brain.inject(text) {
+            self.computer.add_words(text);
             return self.added(text, heard);
         }
+        // A new request: a fresh step budget (and the stop from before is
+        // over, unless these words are one).
+        self.computer.begin_request(text);
         self.jobs.take_turn_lines();
         // Before the brain is asked: the ack, at once.
         self.hub.time_line(heard, true);
@@ -695,6 +747,10 @@ impl Jarvis {
         let taken = self.brain.inject_with(text, || {
             self.hub.user_spoke(text);
             self.gate.heard(text);
+            if crate::computer::is_stop_words(text) {
+                self.stop_computer("the user said stop");
+            }
+            self.computer.add_words(text);
         });
         taken.then(|| self.added(text, heard))
     }
@@ -792,17 +848,25 @@ impl Jarvis {
         self: &Arc<Self>,
         name: &str,
         args: &serde_json::Value,
-    ) -> (String, bool) {
+    ) -> (String, bool, Vec<vibe_client::jarvis::ToolImage>) {
         let me = Arc::clone(self);
         let (n, a) = (name.to_string(), args.clone());
-        let mut call = tokio::spawn(async move { me.tool(&n, &a).await });
+        // The images it attaches (a screenshot) go back with its text.
+        let mut call = tokio::spawn(async move {
+            let ((text, is_error), images) = crate::computer::images_scope(me.tool(&n, &a)).await;
+            (text, is_error, images)
+        });
+        let fell =
+            |e: tokio::task::JoinError| (format!("the call fell over: {e}"), true, Vec::new());
         // A call on the way to a read-back (a risky action, held for "do
         // it") never goes on in the background: its read-back must reach
         // the user in this turn, the one the gate counts it shown after.
-        if crate::actions::may_hold(&self.pool, name, args) {
-            return call
-                .await
-                .unwrap_or_else(|e| (format!("the call fell over: {e}"), true));
+        // Nor does computer use: its screenshot is for this turn, and it
+        // only runs in the user's own.
+        if crate::actions::may_hold(&self.pool, name, args)
+            || crate::computer::is_computer_tool(name)
+        {
+            return call.await.unwrap_or_else(fell);
         }
         let done = match tokio::time::timeout(self.cfg.background_after, &mut call).await {
             Ok(done) => done,
@@ -816,15 +880,18 @@ impl Jarvis {
                 let me = Arc::clone(self);
                 let (tool, args, bg) = (name.to_string(), args.clone(), id.clone());
                 tokio::spawn(async move {
-                    let done = call
-                        .await
-                        .unwrap_or_else(|e| (format!("the call fell over: {e}"), true));
-                    me.background_done(&bg, &tool, &args, done).await;
+                    let (text, is_error, _) = call.await.unwrap_or_else(fell);
+                    me.background_done(&bg, &tool, &args, (text, is_error))
+                        .await;
                 });
-                return (crate::background::still_working(&id, name), false);
+                return (
+                    crate::background::still_working(&id, name),
+                    false,
+                    Vec::new(),
+                );
             }
         };
-        done.unwrap_or_else(|e| (format!("the call fell over: {e}"), true))
+        done.unwrap_or_else(fell)
     }
 
     /// Call `id` that went on in the background ended: its result to the
@@ -938,6 +1005,22 @@ impl Jarvis {
                         .into(),
                 )
             }
+        } else if name == crate::computer::SCREENSHOT {
+            // It reads the screen: only for the user's own words.
+            if self.brain.in_user_turn() {
+                crate::computer::screenshot(&self.computer_ctx(), args).await
+            } else {
+                self.hub.debug(
+                    DebugKind::Action,
+                    "screenshot: refused outside a user turn",
+                    "",
+                );
+                Err(
+                    "Refused: screenshot only runs while answering the user's own words (this \
+                     turn isn't theirs). Nothing was captured."
+                        .into(),
+                )
+            }
         } else if crate::actions::is_action(name) {
             crate::actions::call(&self.hands(), self.brain.in_user_turn(), name, args)
                 .await
@@ -975,6 +1058,16 @@ impl Jarvis {
             gui: self.cfg.gui.as_deref(),
             plans: &self.plans,
             windows: &self.cfg.windows,
+            computer: &self.computer,
+        }
+    }
+
+    /// What the computer-use tools work with.
+    pub fn computer_ctx(&self) -> crate::computer::Ctx<'_> {
+        crate::computer::Ctx {
+            computer: &self.computer,
+            windows: &self.cfg.windows,
+            hub: &self.hub,
         }
     }
 

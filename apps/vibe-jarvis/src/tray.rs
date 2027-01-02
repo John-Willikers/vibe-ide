@@ -22,6 +22,8 @@ pub enum Command {
     RecheckClaude,
     /// Stop talking (a long brief), dropping what is queued.
     StopSpeaking,
+    /// The panic stop's hotkey: a computer-use run stops at once.
+    PanicStop,
     /// Push-to-talk: listen now, without the wake word.
     Listen,
     /// Learn the user's voice (the lines to read show in the panel).

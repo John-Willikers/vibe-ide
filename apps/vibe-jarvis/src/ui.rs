@@ -28,6 +28,10 @@ pub trait Ui: Send + Sync {
     /// none), replacing the last one. Pressing it sends
     /// [`crate::tray::Command::Listen`].
     fn hotkey(&self, _spec: &str) {}
+    /// Register `spec` as the computer-use panic stop's hotkey
+    /// (`Ctrl+Alt+Esc`; empty: none). Pressing it sends
+    /// [`crate::tray::Command::PanicStop`].
+    fn panic_hotkey(&self, _spec: &str) {}
 }
 
 /// No tray: everything goes to the log (Linux, tests, `--no-tray`).

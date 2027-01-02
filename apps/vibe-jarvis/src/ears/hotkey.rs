@@ -107,6 +107,7 @@ fn vk(key: &str) -> Option<u32> {
         "space" => 0x20,
         "enter" | "return" => 0x0D,
         "tab" => 0x09,
+        "esc" | "escape" => 0x1B,
         "pause" | "break" => 0x13,
         "scrolllock" | "scroll lock" | "scroll" => 0x91,
         "insert" | "ins" => 0x2D,
@@ -141,6 +142,8 @@ mod tests {
         assert_eq!(parse("Alt+`").unwrap().vk, 0xC0);
         assert_eq!(parse("F13").unwrap().vk, 0x7C);
         assert_eq!(parse("Pause").unwrap().vk, 0x13);
+        // The panic stop's default.
+        assert_eq!(parse("Ctrl+Alt+Esc").unwrap().vk, 0x1B);
         assert!(parse("J").is_err());
         assert!(parse("Shift+J").is_err());
         assert!(parse("Ctrl+").is_err());

@@ -17,8 +17,37 @@ pub struct JarvisSettings {
     pub voice: VoiceSettings,
     /// How Jarvis listens (wake word, hotkey, microphone, thresholds).
     pub ears: EarsSettings,
+    /// Computer use: the panic stop's hotkey, the step budget.
+    pub computer: ComputerSettings,
     #[serde(flatten)]
     pub extra: serde_json::Map<String, serde_json::Value>,
+}
+
+/// Computer use's settings ([`crate::computer`]).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ComputerSettings {
+    /// The panic stop's global hotkey ("" none): a computer-use run
+    /// stops at once, its input not yet sent dropped.
+    pub panic_hotkey: String,
+    /// Input actions per request before he stops and reports.
+    pub step_budget: u32,
+}
+
+impl Default for ComputerSettings {
+    fn default() -> Self {
+        Self {
+            panic_hotkey: crate::computer::DEFAULT_PANIC_HOTKEY.into(),
+            step_budget: crate::computer::DEFAULT_BUDGET,
+        }
+    }
+}
+
+impl ComputerSettings {
+    /// The step budget, kept sane (1 to 200).
+    pub fn budget(&self) -> u32 {
+        self.step_budget.clamp(1, 200)
+    }
 }
 
 /// `<config dir>/vibe-ide/jarvis.json` (`jarvis-dev.json` for a
@@ -77,6 +106,9 @@ mod tests {
         assert_eq!(back.voice.speed, 1.5);
         assert_eq!(back.voice.engine, vibe_client::jarvis::LOCAL_TTS_ENGINE);
         assert!(back.voice.enabled);
+        // Computer use's defaults: the panic hotkey and a 40-step budget.
+        assert_eq!(back.computer.panic_hotkey, "Ctrl+Alt+Esc");
+        assert_eq!(back.computer.budget(), 40);
     }
 
     #[test]

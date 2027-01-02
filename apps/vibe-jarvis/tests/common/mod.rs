@@ -264,6 +264,9 @@ pub fn app_config(
         background_after: vibe_jarvis::app::BACKGROUND_AFTER,
         // No real desktop in tests (tests/windows.rs sets a fake one).
         windows: Arc::new(vibe_jarvis::desktop::Unsupported),
+        // No real screen either (tests/computer.rs sets a fake one).
+        screen: Arc::new(vibe_jarvis::computer::Unsupported),
+        computer: Default::default(),
     }
 }
 

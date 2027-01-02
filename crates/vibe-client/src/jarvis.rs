@@ -143,6 +143,10 @@ pub enum Event {
         text: String,
         #[serde(default)]
         is_error: bool,
+        /// Images handed to Claude with the text (a screenshot), as MCP
+        /// image content.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        images: Vec<ToolImage>,
     },
     /// Show the Jarvis panel.
     ShowPanel,
@@ -792,6 +796,15 @@ pub struct ConvEntry {
     /// text's first paragraph, as for notices).
     #[serde(skip_serializing_if = "String::is_empty")]
     pub spoken: String,
+}
+
+/// An image in a tool result: base64 data and its MIME type
+/// (`image/png`, `image/jpeg`), the shape of MCP's image content.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ToolImage {
+    pub data: String,
+    #[serde(rename = "mimeType")]
+    pub mime_type: String,
 }
 
 /// What a debug-log line is about.
