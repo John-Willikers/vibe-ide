@@ -332,60 +332,141 @@ pub fn streaming_dir(model: StreamingModel) -> Result<PathBuf> {
 /// `tar` (Windows 10+ has one), and the archive is deleted.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
 pub enum TtsModel {
-    /// Kokoro 82M v0.19, English, int8 (11 voices, 24 kHz), with the
-    /// US English lexicon sherpa-onnx 2.x reads instead of espeak-ng.
+    /// Kokoro 82M v1.0 (sherpa-onnx's multi-lang release), full precision,
+    /// 24 kHz: 54 voices, of which the 28 English ones are offered, with
+    /// the US and British lexicons sherpa-onnx 2.x reads (no espeak-ng).
+    /// It replaced v0.19 int8, whose folder is deleted once it is in.
     #[default]
-    #[serde(rename = "kokoro-int8-en-v0_19")]
-    KokoroEn,
+    #[serde(rename = "kokoro-multi-lang-v1_0")]
+    KokoroV1,
 }
+
+/// A Kokoro voice.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct TtsVoice {
+    /// Kokoro's name (`am_michael`).
+    pub id: &'static str,
+    /// Its speaker id in the model.
+    pub sid: u32,
+    /// `Michael (American man)`.
+    pub label: &'static str,
+    /// Kokoro's own overall grade (VOICES.md: quality and amount of its
+    /// training data), `A` best.
+    pub grade: &'static str,
+}
+
+impl TtsVoice {
+    /// A British voice: read with the British lexicon.
+    pub fn is_british(&self) -> bool {
+        self.id.starts_with('b')
+    }
+}
+
+/// Folders of the TTS models replaced by [`TtsModel::KokoroV1`]: deleted
+/// once it is installed (nothing reads them any more).
+const RETIRED_TTS: &[&str] = &["tts-kokoro-int8-en-v0_19"];
 
 /// The release the TTS archives come from.
 const TTS_RELEASE: &str = "https://github.com/k2-fsa/sherpa-onnx/releases/download/tts-models";
+
+const fn voice(id: &'static str, sid: u32, label: &'static str, grade: &'static str) -> TtsVoice {
+    TtsVoice {
+        id,
+        sid,
+        label,
+        grade,
+    }
+}
+
+/// Kokoro v1.0's English voices, best graded first (speaker ids in the
+/// model's `speaker_names` order: 0-19 American, 20-27 British).
+const KOKORO_V1_VOICES: &[TtsVoice] = &[
+    voice("af_heart", 3, "Heart (American woman)", "A"),
+    voice("af_bella", 2, "Bella (American woman)", "A-"),
+    voice("af_nicole", 6, "Nicole (American woman, soft)", "B-"),
+    voice("bf_emma", 21, "Emma (British woman)", "B-"),
+    voice("am_michael", 16, "Michael (American man)", "C+"),
+    voice("am_fenrir", 14, "Fenrir (American man)", "C+"),
+    voice("am_puck", 18, "Puck (American man)", "C+"),
+    voice("af_aoede", 1, "Aoede (American woman)", "C+"),
+    voice("af_kore", 5, "Kore (American woman)", "C+"),
+    voice("af_sarah", 9, "Sarah (American woman)", "C+"),
+    voice("bm_george", 26, "George (British man)", "C"),
+    voice("bm_fable", 25, "Fable (British man)", "C"),
+    voice("bf_isabella", 22, "Isabella (British woman)", "C"),
+    voice("af_alloy", 0, "Alloy (American woman)", "C"),
+    voice("af_nova", 7, "Nova (American woman)", "C"),
+    voice("af_sky", 10, "Sky (American woman)", "C-"),
+    voice("bm_lewis", 27, "Lewis (British man)", "D+"),
+    voice("am_echo", 12, "Echo (American man)", "D"),
+    voice("am_eric", 13, "Eric (American man)", "D"),
+    voice("am_liam", 15, "Liam (American man)", "D"),
+    voice("am_onyx", 17, "Onyx (American man)", "D"),
+    voice("bm_daniel", 24, "Daniel (British man)", "D"),
+    voice("af_jessica", 4, "Jessica (American woman)", "D"),
+    voice("af_river", 8, "River (American woman)", "D"),
+    voice("bf_alice", 20, "Alice (British woman)", "D"),
+    voice("bf_lily", 23, "Lily (British woman)", "D"),
+    voice("am_santa", 19, "Santa (American man)", "D-"),
+    voice("am_adam", 11, "Adam (American man)", "F+"),
+];
 
 impl TtsModel {
     /// Folder (and settings) name.
     pub fn id(self) -> &'static str {
         match self {
-            Self::KokoroEn => "kokoro-int8-en-v0_19",
+            Self::KokoroV1 => "kokoro-multi-lang-v1_0",
         }
     }
 
     /// A name for settings.
     pub fn label(self) -> &'static str {
         match self {
-            Self::KokoroEn => "Kokoro (English)",
+            Self::KokoroV1 => "Kokoro v1.0",
         }
     }
 
     /// The archive: name, size, SHA-256 (GitHub's asset digest).
     fn archive(self) -> ModelFile {
         match self {
-            Self::KokoroEn => ModelFile {
-                name: "kokoro-int8-en-v0_19.tar.bz2",
-                size: 103_248_205,
-                sha256: "c9f0dd393615805b0bab050c340834d5e684e732aec91c0e860cd30e982c08bd",
+            Self::KokoroV1 => ModelFile {
+                name: "kokoro-multi-lang-v1_0.tar.bz2",
+                size: 349_894_751,
+                sha256: "554078e536e7f426be00f3bda601307dbc26b3baa3607af962abe61fe167c25c",
             },
         }
     }
 
-    /// The files unpacked from the archive (under its top folder).
+    /// The files unpacked from the archive (under its top folder). The
+    /// Chinese lexicon, jieba dictionary, number FSTs and espeak-ng data
+    /// stay in the archive: Jarvis speaks English.
     fn unpacked(self) -> &'static [ModelFile] {
         match self {
-            Self::KokoroEn => &[
+            Self::KokoroV1 => &[
                 ModelFile {
-                    name: "model.int8.onnx",
-                    size: 134_186_977,
-                    sha256: "e0530c5031c03c5dc957edfc6d72582c2246e9b4566643ff67eeb03610c11641",
+                    name: "model.onnx",
+                    size: 325_560_556,
+                    sha256: "b40f62b166ac8164b0627ef48a0b358eda0985e272fb03ef5252e7206305da11",
                 },
                 ModelFile {
                     name: "voices.bin",
-                    size: 5_755_904,
-                    sha256: "a372c67b056ef0b695c375d39b99630d23fb07ad4c8d87aa32a19a62fca523ad",
+                    size: 28_200_960,
+                    sha256: "1c5a5b983d3d50d8586d437a51f3faa2da7919ce76a013c081e65671a3447c29",
                 },
                 ModelFile {
                     name: "tokens.txt",
-                    size: 1_078,
-                    sha256: "4f31c71282d14af4e926cd12462078fe9d20d00c589e63fe2750a8f56d6d7f7b",
+                    size: 687,
+                    sha256: "6ebb6bb288f20f3ae8d004d3c2ca27697da27c037d75e81a60e2a6a663f95425",
+                },
+                ModelFile {
+                    name: "lexicon-us-en.txt",
+                    size: 5_956_885,
+                    sha256: "7daaab53a181be9885b853a8582bf1838186317e5dadacbcef9c426d6fa0da14",
+                },
+                ModelFile {
+                    name: "lexicon-gb-en.txt",
+                    size: 6_366_635,
+                    sha256: "c4cbb37316f62210dff52718a7afcaae24f50c032cc75ab47ae67b831d1049e7",
                 },
                 ModelFile {
                     name: "LICENSE",
@@ -396,47 +477,37 @@ impl TtsModel {
         }
     }
 
-    /// Files downloaded as they are, next to the unpacked ones.
-    fn extra(self) -> &'static [ModelFile] {
-        match self {
-            Self::KokoroEn => &[ModelFile {
-                name: "lexicon-en-us.txt",
-                size: 6_305_773,
-                sha256: "8b67ae549a465eee78f92ecb74644ad90c3c58ce65f19c68baf85878a10ef73a",
-            }],
-        }
-    }
-
     /// The archive's top folder.
     fn top(self) -> &'static str {
         self.id()
     }
 
-    /// The voices, by speaker id (`id`, label).
-    pub fn voices(self) -> &'static [(&'static str, &'static str)] {
+    /// The voices offered, best graded first.
+    pub fn voices(self) -> &'static [TtsVoice] {
         match self {
-            Self::KokoroEn => &[
-                ("af", "American woman (Alloy)"),
-                ("af_bella", "American woman (Bella)"),
-                ("af_nicole", "American woman (Nicole)"),
-                ("af_sarah", "American woman (Sarah)"),
-                ("af_sky", "American woman (Sky)"),
-                ("am_adam", "American man (Adam)"),
-                ("am_michael", "American man (Michael)"),
-                ("bf_emma", "British woman (Emma)"),
-                ("bf_isabella", "British woman (Isabella)"),
-                ("bm_george", "British man (George)"),
-                ("bm_lewis", "British man (Lewis)"),
-            ],
+            Self::KokoroV1 => KOKORO_V1_VOICES,
+        }
+    }
+
+    /// Voice `id`, if it has it.
+    pub fn voice(self, id: &str) -> Option<&'static TtsVoice> {
+        self.voices().iter().find(|v| v.id == id)
+    }
+
+    /// The lexicon file a voice is read with (in [`Self::dir`]).
+    pub fn lexicon(self, british: bool) -> &'static str {
+        match self {
+            Self::KokoroV1 if british => "lexicon-gb-en.txt",
+            Self::KokoroV1 => "lexicon-us-en.txt",
         }
     }
 
     /// Download size in bytes.
     pub fn size_bytes(self) -> u64 {
-        self.archive().size + self.extra().iter().map(|f| f.size).sum::<u64>()
+        self.archive().size
     }
 
-    /// `105 MB`.
+    /// `350 MB`.
     pub fn size_label(self) -> String {
         size_label(self.size_bytes())
     }
@@ -451,13 +522,13 @@ impl TtsModel {
         self.dir().is_ok_and(|d| {
             self.unpacked()
                 .iter()
-                .chain(self.extra())
                 .all(|f| file_ok(&d.join(f.name), f.size))
         })
     }
 
     /// Downloads and unpacks what is missing; `progress(done, total)`
-    /// over the downloads. Blocking.
+    /// over the download. Blocking. Once it is in, the folders of the
+    /// models it replaced are deleted.
     pub fn ensure_with(
         self,
         cancel: &AtomicBool,
@@ -465,22 +536,6 @@ impl TtsModel {
     ) -> Result<PathBuf> {
         let dir = self.dir()?;
         let total = self.size_bytes();
-        let mut before = 0;
-        for f in self.extra() {
-            let dest = dir.join(f.name);
-            if !file_ok(&dest, f.size) {
-                let expected = Expected {
-                    size: f.size,
-                    sha256: f.sha256.to_string(),
-                };
-                let url = format!("{TTS_RELEASE}/{}", f.name);
-                download(&url, &dest, &expected, cancel, |d, _| {
-                    progress(before + d, total)
-                })?;
-            }
-            before += f.size;
-            progress(before, total);
-        }
         if !self
             .unpacked()
             .iter()
@@ -494,14 +549,15 @@ impl TtsModel {
                     sha256: a.sha256.to_string(),
                 };
                 let url = format!("{TTS_RELEASE}/{}", a.name);
-                download(&url, &archive, &expected, cancel, |d, _| {
-                    progress(before + d, total)
-                })?;
+                download(&url, &archive, &expected, cancel, |d, _| progress(d, total))?;
             }
             unpack(&dir, a.name, self.top(), self.unpacked())?;
             let _ = fs::remove_file(&archive);
         }
         progress(total, total);
+        if let Some(models) = dir.parent() {
+            remove_retired(models);
+        }
         Ok(dir)
     }
 
@@ -511,6 +567,19 @@ impl TtsModel {
         match fs::remove_dir_all(&dir) {
             Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(e),
             _ => Ok(()),
+        }
+    }
+}
+
+/// Delete the retired TTS model folders in `models` (best effort).
+fn remove_retired(models: &Path) {
+    for old in RETIRED_TTS {
+        let d = models.join(old);
+        if d.is_dir() {
+            match fs::remove_dir_all(&d) {
+                Ok(()) => log::info!("tts: deleted the old voice model {}", d.display()),
+                Err(e) => log::warn!("tts: couldn't delete {}: {e}", d.display()),
+            }
         }
     }
 }

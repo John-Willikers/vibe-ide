@@ -8,6 +8,8 @@
 # The enrollment lines are apps/vibe-jarvis/src/ears/enroll.rs's LINES.
 #
 # Needs ffmpeg and the Kokoro model (downloaded by the tts_say example).
+# The clips checked in were made with Kokoro v0.19; running this again
+# makes them with v1.0 (same voices by name, different audio).
 #
 #   scripts/jarvis-ears-fixtures.sh
 set -euo pipefail
@@ -22,9 +24,9 @@ cargo build --release -p vibe-voice --no-default-features --features tts --examp
     --manifest-path "$root/Cargo.toml"
 say_bin="$root/target/release/examples/tts_say"
 
-ME=6   # am_michael
-HER=7  # bf_emma
-TV=9   # bm_george
+ME=am_michael
+HER=bf_emma
+TV=bm_george
 
 # say NAME VOICE TEXT: NAME.wav in $out (16 kHz mono s16).
 say() {
