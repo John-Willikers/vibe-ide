@@ -351,14 +351,80 @@ async fn a_quiet_spell_closes_it() {
     e.will_hear("A jarvis what's running", 0.8);
     r.mic.play(&wake(USER_HZ));
     r.wait_said(Who::Jarvis, "You asked: What's running").await;
+    // A risky action read back, never answered.
+    r.jarvis
+        .gate
+        .hold("merge", serde_json::json!({}), "Merge the parser branch");
     r.wait_log("conversation: listening (closes after 4 s")
         .await;
     r.wait_log("conversation closed: idle").await;
     assert!(!in_conv(&r));
+    // Gone quiet: nothing risky stays confirmable.
+    assert!(r.jarvis.gate.pending().is_empty());
+    assert!(
+        r.jarvis
+            .hub
+            .panel()
+            .debug
+            .iter()
+            .any(|d| d.text.contains("went quiet: dropped 1 read-back(s)")),
+        "{:#?}",
+        r.jarvis.hub.panel().debug
+    );
     let before = answers(&r);
     say(&r, &e, "Anything else").await;
     tokio::time::sleep(Duration::from_millis(500)).await;
     assert_eq!(answers(&r), before, "{:#?}", r.conv());
+}
+
+#[tokio::test]
+async fn turns_left_over_never_hold_a_new_conversation_open() {
+    let (r, e) = fake_rig(false).await;
+    set_idle(&r, 4);
+    let control = std::sync::Arc::clone(&r.jarvis.ears.as_ref().unwrap().control);
+    let turns = |n: u32| control.turns.store(n, std::sync::atomic::Ordering::SeqCst);
+    let state = |r: &Rig| r.jarvis.hub.status().ears.state;
+    e.will_hear("A jarvis what's running", 0.8);
+    r.mic.play(&wake(USER_HZ));
+    r.wait_said(Who::Jarvis, "You asked: What's running").await;
+    assert!(in_conv(&r));
+    // A line's turn lost on the way (its Heard dropped as stale when the
+    // ears went off): closing the conversation forgets it...
+    turns(3);
+    let mut settings = r.jarvis.hub.status().ears.settings;
+    settings.enabled = false;
+    r.jarvis
+        .ears_request(vibe_client::jarvis::Request::SetEars {
+            settings: settings.clone(),
+        });
+    r.wait("the ears off", || {
+        state(&r) == vibe_client::jarvis::EarsState::Off
+    })
+    .await;
+    assert_eq!(control.turns.load(std::sync::atomic::Ordering::SeqCst), 0);
+    // ...and so does a fresh listener.
+    turns(2);
+    settings.enabled = true;
+    r.jarvis
+        .ears_request(vibe_client::jarvis::Request::SetEars { settings });
+    r.wait("the ears on", || {
+        state(&r) == vibe_client::jarvis::EarsState::Listening
+    })
+    .await;
+    assert_eq!(control.turns.load(std::sync::atomic::Ordering::SeqCst), 0);
+    // A new conversation goes quiet as usual.
+    r.wait_idle().await;
+    e.heard.lock().unwrap().clear();
+    e.will_hear("A jarvis what's next", 0.8);
+    r.mic.play(&wake(USER_HZ));
+    r.wait_said(Who::Jarvis, "You asked: What's next").await;
+    let log = r.ears_log().len();
+    r.wait("it to go quiet", || {
+        r.ears_log()[log..]
+            .iter()
+            .any(|l| l.contains("conversation closed: idle"))
+    })
+    .await;
 }
 
 #[tokio::test]

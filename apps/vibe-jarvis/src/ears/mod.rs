@@ -237,6 +237,10 @@ impl Jarvis {
         let old = Arc::clone(&ears);
         let _ = tokio::task::spawn_blocking(move || old.shut_down()).await;
         ears.control.stop.store(false, Ordering::SeqCst);
+        // A fresh listener: no conversation, no turns left from the old
+        // one's lines (dropped as stale on the way).
+        ears.control.close_conversation();
+        self.hub.update_status(|s| s.ears.conversation = false);
         // The microphones to pick from (the panel's Ears tab).
         if let Ok(Ok(devices)) = tokio::task::spawn_blocking(vibe_voice::list_input_devices).await {
             let names: Vec<String> = devices.into_iter().map(|d| d.name).collect();
@@ -373,16 +377,10 @@ impl Jarvis {
     fn users_line(&self, ears: &Ears, u: &Utterance) -> bool {
         let log = |text: &str, detail: &str| self.hub.debug(DebugKind::Ears, text, detail);
         log(&format!("heard: \"{}\"", u.text), &describe(u));
-        // Heard just before a dismiss, a mute or the brain's end.
-        if u.trigger == Trigger::Conversation && !ears.control.in_conversation() {
-            log("ignored: the conversation closed", &u.text);
-            self.swallowed(&u.text);
-            return false;
-        }
         // Only the user: other voices (someone in the room, the TV) are
         // dropped.
         let threshold = ears.settings().voice_threshold;
-        match (u.trigger, &u.voice) {
+        let voice_ok = match (u.trigger, &u.voice) {
             (Trigger::Hotkey, _) => true,
             (_, VoiceScore::Score(v)) if *v < threshold => {
                 log(
@@ -419,7 +417,15 @@ impl Jarvis {
                 );
                 true
             }
+        };
+        // The user's, but heard just before a dismiss, a mute or the
+        // brain's end: words that confirm nothing.
+        if voice_ok && u.trigger == Trigger::Conversation && !ears.control.in_conversation() {
+            log("ignored: the conversation closed", &u.text);
+            self.swallowed(&u.text);
+            return false;
         }
+        voice_ok
     }
 
     /// A line of the user's: what to do about it. True when the brain
@@ -686,6 +692,20 @@ impl Jarvis {
             "",
         );
         self.hub.update_status(|s| s.ears.conversation = false);
+        // Gone quiet: nothing risky stays confirmable.
+        if why == Close::Idle {
+            let dropped = self.gate.cancel_all();
+            if dropped > 0 {
+                self.hub.debug(
+                    DebugKind::Action,
+                    &format!(
+                        "the conversation went quiet: dropped {dropped} read-back(s) waiting for \
+                         \"do it\""
+                    ),
+                    "",
+                );
+            }
+        }
         self.announcer.poke();
     }
 

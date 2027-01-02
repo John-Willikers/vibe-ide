@@ -57,8 +57,9 @@ toasts.
   (the ears) reach the gate like typed ones, so "do it" works out loud;
   the user's lines the ears take themselves (a dismiss, a hold phrase, a
   line for someone else, "Say again?") count as words that aren't "do
-  it", and a dismiss ("we're good", "that's all") drops every read-back
-  waiting (Debug log: "dismissed: dropped N read-back(s)…").
+  it", and a dismiss ("we're good", "that's all") or a conversation going
+  quiet drops every read-back waiting (Debug log: "dismissed: dropped N
+  read-back(s)…" / "the conversation went quiet: dropped N read-back(s)…").
   Right after he speaks up about a prompt waiting, the brain's context
   has a "You last spoke up" line naming the session (and the context
   lists the permission prompts waiting), so "yeah, allow it" answers it

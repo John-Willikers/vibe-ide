@@ -328,6 +328,9 @@ impl Control {
         if was {
             self.cancel_follow_up();
         }
+        // No turn outlives its conversation (a line dropped on the way
+        // would hold the next one's quiet spell forever).
+        self.turns.store(0, Ordering::SeqCst);
         was
     }
 
