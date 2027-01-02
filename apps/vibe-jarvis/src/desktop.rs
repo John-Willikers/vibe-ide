@@ -983,6 +983,20 @@ mod tests {
     }
 
     #[test]
+    fn the_brain_is_taught_the_window_tools() {
+        let p = crate::brain::SYSTEM_PROMPT;
+        for want in [
+            "\"minimize Discord\"",
+            "\"put my game down\"",
+            "is list_windows",
+            "is open_gui instead",
+            "won't let go",
+        ] {
+            assert!(p.contains(want), "{want}");
+        }
+    }
+
+    #[test]
     fn a_full_screen_video_player_is_not_the_game() {
         let d = vec![fg(fs(w(
             1,
