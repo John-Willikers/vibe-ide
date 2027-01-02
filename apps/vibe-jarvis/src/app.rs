@@ -52,6 +52,9 @@ pub struct Config {
     /// A tool call running longer than this carries on in the background
     /// and reports back later ([`crate::background`]).
     pub background_after: std::time::Duration,
+    /// The PC's windows, for `list_windows` / `window`
+    /// ([`crate::desktop::system`]: Win32 on Windows, refused elsewhere).
+    pub windows: Arc<dyn crate::desktop::WindowBackend>,
 }
 
 /// How long a tool call may hold the brain's turn before it goes on in
@@ -104,6 +107,7 @@ impl Config {
             announce: crate::announce::AnnounceConfig::default(),
             acks: true,
             background_after: BACKGROUND_AFTER,
+            windows: crate::desktop::system(),
         }
     }
 }
@@ -918,6 +922,22 @@ impl Jarvis {
                 }
                 crate::hub::clip(&text, crate::tools::MAX_RESULT)
             })
+        } else if name == crate::desktop::LIST_WINDOWS {
+            // Only for the user's own words, like the write tools.
+            if self.brain.in_user_turn() {
+                crate::desktop::list_windows(Arc::clone(&self.cfg.windows), &self.hub).await
+            } else {
+                self.hub.debug(
+                    DebugKind::Action,
+                    "list_windows: refused outside a user turn",
+                    "",
+                );
+                Err(
+                    "Refused: list_windows only runs while answering the user's own words (this \
+                     turn isn't theirs)."
+                        .into(),
+                )
+            }
         } else if crate::actions::is_action(name) {
             crate::actions::call(&self.hands(), self.brain.in_user_turn(), name, args)
                 .await
@@ -954,6 +974,7 @@ impl Jarvis {
             hub: &self.hub,
             gui: self.cfg.gui.as_deref(),
             plans: &self.plans,
+            windows: &self.cfg.windows,
         }
     }
 

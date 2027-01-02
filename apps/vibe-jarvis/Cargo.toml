@@ -41,11 +41,13 @@ vibe-transport.workspace = true
 # dictation); no Whisper.
 vibe-voice = { path = "../../crates/vibe-voice", default-features = false, features = ["tts", "cloud"] }
 
-# The tray icon, menu, toasts, the Ask box (plain Win32), start with
+# The tray icon, menu, toasts, the Ask box (plain Win32), window control
+# (list_windows / window: EnumWindows, ShowWindow, DWM cloaking), start with
 # Windows (HKCU Run key), the single-instance mutex and the log file.
 [target.'cfg(windows)'.dependencies]
 windows-sys = { version = "=0.61.2", features = [
     "Win32_Foundation",
+    "Win32_Graphics_Dwm",
     "Win32_Graphics_Gdi",
     "Win32_Security",
     "Win32_System_Console",
