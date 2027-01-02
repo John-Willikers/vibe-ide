@@ -32,6 +32,14 @@ pub enum VoiceReport {
     Debug(String, String),
 }
 
+/// What the speaker's thread plays.
+#[derive(Debug, Clone, PartialEq)]
+enum Utterance {
+    Text(String),
+    /// The soft two-note chime ([`chime_samples`]).
+    Chime,
+}
+
 /// Where [`VoiceReport`]s go.
 pub type Reporter = Arc<dyn Fn(VoiceReport) + Send + Sync>;
 
@@ -40,7 +48,7 @@ struct Shared {
     out: Arc<dyn AudioOut>,
     ui: Arc<dyn Ui>,
     settings: Mutex<VoiceSettings>,
-    queue: Mutex<VecDeque<String>>,
+    queue: Mutex<VecDeque<Utterance>>,
     wake: Condvar,
     speaking: AtomicBool,
     /// The utterance being spoken's stop flag.
@@ -185,7 +193,12 @@ impl Speaker for VoiceSpeaker {
         if spoken.is_empty() {
             return;
         }
-        lock(&self.shared.queue).push_back(spoken);
+        lock(&self.shared.queue).push_back(Utterance::Text(spoken));
+        self.shared.wake.notify_all();
+    }
+
+    fn chime(&self) {
+        lock(&self.shared.queue).push_back(Utterance::Chime);
         self.shared.wake.notify_all();
     }
 
@@ -231,15 +244,35 @@ fn worker(s: &Shared) {
             // Taken with its stop flag under the queue's lock, so a stop
             // can't fall between them.
             let stop = Arc::new(AtomicBool::new(false));
-            let text = {
+            let utterance = {
                 let mut q = lock(&s.queue);
-                let Some(text) = q.pop_front() else {
+                let Some(u) = q.pop_front() else {
                     break;
                 };
                 *lock(&s.current) = Arc::clone(&stop);
-                text
+                u
             };
             let settings = lock(&s.settings).clone();
+            let text = match utterance {
+                Utterance::Text(t) => t,
+                // No voice, no chime (and no toast for it).
+                Utterance::Chime if !settings.enabled => continue,
+                Utterance::Chime => {
+                    if playback.is_none() {
+                        playback = s.out.open(&settings.output_device).ok();
+                    }
+                    if let Some(pb) = playback.as_mut() {
+                        let played = pb
+                            .write(&chime_samples(), CHIME_RATE)
+                            .and_then(|()| pb.drain(&stop));
+                        if let Err(e) = played {
+                            log::warn!("voice: couldn't chime: {e}");
+                            playback = None;
+                        }
+                    }
+                    continue;
+                }
+            };
             if !settings.enabled {
                 s.toast(&text);
                 continue;
@@ -329,6 +362,24 @@ fn say_one(
         }
         Err(e) => Err(e.to_string()),
     }
+}
+
+/// The chime's sample rate.
+pub const CHIME_RATE: u32 = 24_000;
+
+/// A soft two-note chime (about half a second, quiet): "I've got
+/// something" without words.
+pub fn chime_samples() -> Vec<f32> {
+    let note = |hz: f32, secs: f32| {
+        let n = (CHIME_RATE as f32 * secs) as usize;
+        (0..n).map(move |i| {
+            let t = i as f32 / CHIME_RATE as f32;
+            // A quick rise and a long fade.
+            let env = (t / 0.01).min(1.0) * (-t * 7.0).exp();
+            0.18 * env * (std::f32::consts::TAU * hz * t).sin()
+        })
+    };
+    note(880.0, 0.22).chain(note(1318.5, 0.38)).collect()
 }
 
 /// `text` as it should be read out: no markdown marks, code or links.
@@ -501,6 +552,33 @@ pub(crate) mod tests {
         assert!(!r.out.played.lock().unwrap().is_empty());
         assert!(r.toasts.0.lock().unwrap().is_empty());
         assert!(!r.speaker.is_speaking());
+    }
+
+    #[test]
+    fn a_chime_plays_without_words_or_toasts() {
+        let r = rig(0, VoiceSettings::default());
+        r.speaker.chime();
+        wait("chimed", || {
+            r.out.played.lock().unwrap().len() == chime_samples().len()
+        });
+        assert!(r.local.said.lock().unwrap().is_empty());
+        assert!(r.toasts.0.lock().unwrap().is_empty());
+        // Soft: quiet, and about half a second.
+        let c = chime_samples();
+        assert!(c.iter().all(|x| x.abs() <= 0.2));
+        assert!((0.4..0.8).contains(&(c.len() as f32 / CHIME_RATE as f32)));
+        // With the voice off: nothing at all.
+        let off = rig(
+            0,
+            VoiceSettings {
+                enabled: false,
+                ..Default::default()
+            },
+        );
+        off.speaker.chime();
+        off.speaker.say("After it.");
+        wait("the toast", || off.toasts.0.lock().unwrap().len() == 1);
+        assert!(off.out.played.lock().unwrap().is_empty());
     }
 
     #[test]

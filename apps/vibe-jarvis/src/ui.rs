@@ -68,6 +68,9 @@ pub trait Speaker: Send + Sync {
     fn is_speaking(&self) -> bool {
         false
     }
+    /// A soft chime: "I've got something" without words (nothing
+    /// without a voice: never a toast or a window).
+    fn chime(&self) {}
 }
 
 /// The stub speaker: a toast per utterance.

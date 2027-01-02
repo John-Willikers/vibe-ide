@@ -203,6 +203,9 @@ pub struct HostPool {
     /// Who hears about sessions starting, finishing a turn and ending
     /// (the gist-card writer).
     work: Mutex<Vec<tokio::sync::mpsc::UnboundedSender<WorkSignal>>>,
+    /// Who hears about every host event (the announcer), with its host's
+    /// key.
+    events: Mutex<Vec<tokio::sync::mpsc::UnboundedSender<(String, HostEvent)>>>,
 }
 
 /// A host and the task keeping it connected.
@@ -216,6 +219,7 @@ impl HostPool {
             backoff,
             slots: Mutex::new(BTreeMap::new()),
             work: Mutex::new(Vec::new()),
+            events: Mutex::new(Vec::new()),
         })
     }
 
@@ -224,6 +228,17 @@ impl HostPool {
     pub fn watch_work(&self) -> tokio::sync::mpsc::UnboundedReceiver<WorkSignal> {
         let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
         self.work.lock().unwrap_or_else(|e| e.into_inner()).push(tx);
+        rx
+    }
+
+    /// Hear about every host event (a notification, a sub-agent), with
+    /// its host's key, from now on.
+    pub fn watch_events(&self) -> tokio::sync::mpsc::UnboundedReceiver<(String, HostEvent)> {
+        let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+        self.events
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .push(tx);
         rx
     }
 
@@ -519,11 +534,19 @@ impl HostPool {
             return;
         }
         let signals = crate::gist_writer::signals_of(&slot.spec.key, &slot.label(), &msg);
-        let (notes, changed) = {
+        let (notes, changed, events) = {
             let mut s = slot.lock();
-            crate::snapshot::apply(&mut s, msg)
+            crate::snapshot::apply_events(&mut s, msg)
         };
         self.signal(signals);
+        if !events.is_empty() {
+            let mut watchers = self.events.lock().unwrap_or_else(|e| e.into_inner());
+            watchers.retain(|tx| {
+                events
+                    .iter()
+                    .all(|ev| tx.send((slot.spec.key.clone(), ev.clone())).is_ok())
+            });
+        }
         for note in notes {
             self.hub
                 .debug(DebugKind::Event, &format!("{}: {note}", slot.spec.key), "");

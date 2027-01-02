@@ -185,6 +185,89 @@ pub fn command(text: &str) -> Option<Command> {
     None
 }
 
+/// What the user says about what he brought up on his own.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Hold {
+    /// "Not right now", "give me a sec": keep it (and what comes after)
+    /// for later.
+    Hold,
+    /// "Okay, go ahead", "what you got?": out with it.
+    Resume,
+}
+
+const HOLD: [&[&str]; 14] = [
+    &["not", "right", "now"],
+    &["not", "now"],
+    &["give", "me", "a", "sec"],
+    &["give", "me", "a", "second"],
+    &["give", "me", "a", "minute"],
+    &["give", "me", "a", "moment"],
+    &["one", "sec"],
+    &["one", "second"],
+    &["just", "a", "sec"],
+    &["just", "a", "second"],
+    &["in", "a", "minute"],
+    &["later"],
+    &["tell", "me", "later"],
+    &["not", "yet"],
+];
+
+const RESUME: [&[&str]; 14] = [
+    &["go", "ahead"],
+    &["what", "you", "got"],
+    &["what've", "you", "got"],
+    &["what", "have", "you", "got"],
+    &["what", "do", "you", "got"],
+    &["what", "do", "you", "have"],
+    &["whatcha", "got"],
+    &["what", "was", "it"],
+    &["what", "is", "it"],
+    &["let's", "hear", "it"],
+    &["go", "on"],
+    &["i'm", "ready"],
+    &["shoot"],
+    &["okay", "go"],
+];
+
+/// What `text` says about what he wanted to bring up, if anything: hold
+/// it ("not right now") or out with it ("what you got?").
+pub fn hold(text: &str) -> Option<Hold> {
+    let w: Vec<String> = words(text)
+        .into_iter()
+        .filter(|x| {
+            !matches!(
+                x.as_str(),
+                "please"
+                    | "jarvis"
+                    | "oh"
+                    | "uh"
+                    | "um"
+                    | "hey"
+                    | "yo"
+                    | "so"
+                    | "alright"
+                    | "boss"
+                    | "sure"
+                    | "yeah"
+                    | "ok"
+                    | "then"
+            )
+        })
+        .collect();
+    if w.is_empty() {
+        return None;
+    }
+    if HOLD.iter().any(|p| is(&w, p, 1)) {
+        return Some(Hold::Hold);
+    }
+    // "Okay, go ahead": "okay" is part of the phrase only when it's all.
+    let bare: Vec<String> = w.iter().filter(|x| *x != "okay").cloned().collect();
+    if RESUME.iter().any(|p| is(&w, p, 1) || is(&bare, p, 1)) {
+        return Some(Hold::Resume);
+    }
+    None
+}
+
 /// A number word's value ("twenty" 20, "5" 5).
 fn number(word: &str) -> Option<u32> {
     if let Ok(n) = word.parse() {
@@ -292,6 +375,30 @@ mod tests {
         );
         assert_eq!(strip_wake("Jarvis, stop."), ("Stop.".into(), true));
         assert_eq!(words("Yeah, do THAT!"), ["yeah", "do", "that"]);
+    }
+
+    #[test]
+    fn hold_and_resume() {
+        use super::Hold::{Hold, Resume};
+        assert_eq!(hold("Not right now"), Some(Hold));
+        assert_eq!(hold("Not right now, Jarvis."), Some(Hold));
+        assert_eq!(hold("Give me a sec"), Some(Hold));
+        assert_eq!(hold("Give me a second, boss"), Some(Hold));
+        assert_eq!(hold("Later"), Some(Hold));
+        assert_eq!(hold("Okay, go ahead"), Some(Resume));
+        assert_eq!(hold("Go ahead"), Some(Resume));
+        assert_eq!(hold("What you got?"), Some(Resume));
+        assert_eq!(hold("Alright, what have you got?"), Some(Resume));
+        assert_eq!(hold("What do you got"), Some(Resume));
+        // Not these.
+        assert_eq!(hold("Go ahead and merge the parser branch"), None);
+        assert_eq!(hold("What's running on the server right now"), None);
+        assert_eq!(hold("I'll do it later tonight after the build"), None);
+        assert_eq!(hold("Okay"), None);
+        assert_eq!(hold(""), None);
+        // Other commands don't take them.
+        assert_eq!(command("Not right now"), None);
+        assert_eq!(command("What you got?"), None);
     }
 
     #[test]

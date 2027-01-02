@@ -28,7 +28,16 @@ pub struct Hub {
     tx: broadcast::Sender<Event>,
     ui: Arc<dyn Ui>,
     speaker: Arc<dyn Speaker>,
+    /// Where [`speak_up`](Hub::speak_up) items go (the announcer).
+    speak_up: Mutex<Option<SpeakUp>>,
+    /// When the user last talked or typed to him.
+    last_user: Mutex<Option<std::time::Instant>>,
+    /// Woken when the user talks or types to him.
+    user_active: tokio::sync::Notify,
 }
+
+/// Takes what Jarvis wants to bring up on his own ([`Hub::speak_up`]).
+pub type SpeakUp = Arc<dyn Fn(crate::announce::Item) + Send + Sync>;
 
 #[derive(Default)]
 struct Inner {
@@ -48,6 +57,9 @@ impl Hub {
             tx,
             ui,
             speaker,
+            speak_up: Mutex::new(None),
+            last_user: Mutex::new(None),
+            user_active: tokio::sync::Notify::new(),
         });
         hub.ui.health(Health::Ok, health_tip(Health::Ok));
         hub
@@ -98,8 +110,29 @@ impl Hub {
         let _ = self.tx.send(Event::Said(entry));
     }
 
+    /// The user is at it: talked or typed to him, pressed the hotkey.
+    pub fn touch(&self) {
+        *self.last_user.lock().unwrap_or_else(|e| e.into_inner()) = Some(std::time::Instant::now());
+        self.user_active.notify_one();
+    }
+
+    /// How long since the user last talked or typed to him (`None`: not
+    /// yet).
+    pub fn since_user(&self) -> Option<std::time::Duration> {
+        self.last_user
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .map(|t| t.elapsed())
+    }
+
+    /// Wait until the user talks or types to him.
+    pub async fn user_active(&self) {
+        self.user_active.notified().await;
+    }
+
     /// The user typed (or, from #208, said) `text`.
     pub fn user_said(&self, text: &str) {
+        self.touch();
         log::info!("user: {text}");
         self.push_conv(Who::User, text, "");
         self.debug(DebugKind::Heard, &format!("typed: {text}"), "");
@@ -107,6 +140,7 @@ impl Hub {
 
     /// The user said `text` out loud (the ears heard it).
     pub fn user_spoke(&self, text: &str) {
+        self.touch();
         log::info!("user (spoken): {text}");
         self.push_conv(Who::User, text, "");
         self.debug(DebugKind::Heard, &format!("said: {text}"), "");
@@ -137,6 +171,12 @@ impl Hub {
         self.speaker.stop();
     }
 
+    /// A soft chime (a reminder, "I've got something").
+    pub fn chime(&self) {
+        log::info!("chime");
+        self.speaker.chime();
+    }
+
     /// Talking right now.
     pub fn is_speaking(&self) -> bool {
         self.speaker.is_speaking()
@@ -147,6 +187,25 @@ impl Hub {
         log::info!("notice: {text}");
         self.push_conv(Who::Notice, text, "");
         self.speaker.say(text);
+    }
+
+    /// Bring `item` up when it's a good time ([`crate::announce`]); with
+    /// no announcer, at once.
+    pub fn speak_up(&self, item: crate::announce::Item) {
+        let sink = self
+            .speak_up
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
+        match sink {
+            Some(f) => f(item),
+            None => self.notice(&crate::announce::brief(&item)),
+        }
+    }
+
+    /// Where [`speak_up`](Self::speak_up) items go from now on.
+    pub fn set_speak_up(&self, f: SpeakUp) {
+        *self.speak_up.lock().unwrap_or_else(|e| e.into_inner()) = Some(f);
     }
 
     /// A debug-log line (also logged).

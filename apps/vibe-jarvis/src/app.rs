@@ -44,6 +44,8 @@ pub struct Config {
     pub voice: Option<VoiceSetup>,
     /// The ears; `None`: typed questions only.
     pub ears: Option<crate::ears::EarsSetup>,
+    /// How he paces speaking up on his own ([`crate::announce`]).
+    pub announce: crate::announce::AnnounceConfig,
 }
 
 /// Env var: the `claude` to run as the brain (tests, unusual installs).
@@ -88,6 +90,7 @@ impl Config {
             gist: crate::gist_writer::GistConfig::default(),
             voice: Some(VoiceSetup::real(crate::settings::default_path())),
             ears: Some(crate::ears::EarsSetup::real(crate::settings::default_path())),
+            announce: crate::announce::AnnounceConfig::default(),
         }
     }
 }
@@ -106,6 +109,10 @@ pub struct Jarvis {
     pub jobs: Arc<crate::jobs::Jobs>,
     /// The ears (when [`Config::ears`] is set).
     pub ears: Option<Arc<crate::ears::Ears>>,
+    /// What he'll speak up about, and when.
+    pub announcer: Arc<crate::announce::Announcer>,
+    /// Is the user there (the hosts' notifications hubs)?
+    pub presence: crate::presence::Presence,
     /// "Check for Claude again".
     recheck: tokio::sync::Notify,
 }
@@ -143,7 +150,13 @@ impl Jarvis {
         let listener = vibe_ipc::Listener::bind(&cfg.endpoint)
             .map_err(|e| anyhow::anyhow!("cannot listen on {}: {e}", cfg.endpoint.display()))?;
         let pool = HostPool::new(Arc::clone(&hub), cfg.vibed.clone(), cfg.backoff);
+        let host_events = pool.watch_events();
         pool.start(cfg.hosts.clone());
+        let announcer = crate::announce::Announcer::new(cfg.announce.clone());
+        {
+            let a = Arc::clone(&announcer);
+            hub.set_speak_up(Arc::new(move |item| a.push(item)));
+        }
         let context: crate::brain::ContextFn = {
             let pool = Arc::clone(&pool);
             let hub = Arc::clone(&hub);
@@ -184,6 +197,8 @@ impl Jarvis {
             voice,
             jobs,
             ears: cfg_ears,
+            announcer,
+            presence: crate::presence::Presence::new(),
             recheck: tokio::sync::Notify::new(),
         });
         jarvis.publish_voice();
@@ -203,6 +218,8 @@ impl Jarvis {
         tokio::spawn(Arc::clone(&jarvis).fetch_voice());
         tokio::spawn(Arc::clone(&jarvis).watch_claude());
         tokio::spawn(Arc::clone(&jarvis).run_ears());
+        tokio::spawn(Arc::clone(&jarvis).run_announcer(host_events));
+        tokio::spawn(Arc::clone(&jarvis).run_presence());
         log::info!("listening on {}", jarvis.cfg.endpoint.display());
         Ok(jarvis)
     }
@@ -440,6 +457,14 @@ impl Jarvis {
 
     /// The user's `text` (already in the conversation): the answer.
     async fn answer(&self, text: &str) -> (String, bool) {
+        // "Not right now" / "what you got?" about what he brought up.
+        if let Some(reply) = self.on_hold_phrase(text) {
+            if reply.is_empty() {
+                return ("Here's what I held, boss.".into(), false);
+            }
+            self.hub.jarvis_said(&reply);
+            return (reply, false);
+        }
         // The answer to "want it?" (a Fable offer, a retry): the app's
         // own gate, the brain isn't asked.
         if let Some(reply) = self.jobs.answer(text) {

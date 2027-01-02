@@ -128,6 +128,31 @@ the GUI's Jarvis panel; when it can't talk, answers are toasts.
   models are downloaded once at start into the voice models folder.
   `Ears::voice_active(within)` / `last_voice_ms()` say whether anyone
   talked lately (wake word or not), for speaking up only in a gap.
+- Speaking up on his own (`src/announce.rs`): host events (a prompt
+  waiting, a session done, a red Actions run, a background sub-agent
+  back) and failed Opus / Fable jobs go into a queue, prompts first, then
+  sessions done, CI, jobs, sub-agents (oldest first within each); one
+  item per session and kind (a second "done" adds a repeat, a "done"
+  drops that session's prompt). He says one at a time, named by the
+  session's gist card (its intent's first line), else the session's name:
+  "Boss, Dale's tavern dialogue is waiting on you." A prompt already
+  answered is dropped unsaid. Only voice and a chime (toasts without a
+  voice): never a window. He waits while he talks, thinks or hears you,
+  and while the ears hear anyone talking (a voice within 1.5 s); after
+  20 s without a gap, one soft chime. After each he listens 8 s without
+  the wake word: "not right now" / "give me a sec" / "later" holds it
+  (and what comes after, quietly); "okay, go ahead" / "what you got?"
+  (or the Held tab's Go ahead) says them, from where he left off, gap or
+  not. Held 15 minutes: one soft chime. Muted ("go quiet") or away, he
+  says nothing; back, with more than one waiting, one summary ("While you
+  were away, boss: 3 things. …"). Away is the notifications hubs' call
+  (`src/presence.rs`): like the GUI he sends `ReportPresence` to every
+  host every 20 s and at once when you talk or type to him (the idle time
+  is the OS's on Windows, or the time since you last talked to him,
+  whichever is less), and while every host that answers says away he
+  keeps quiet and the phone push takes over. The Held tab lists what
+  waits, in order, and why (held since, muted, away, waiting for a gap),
+  with Go ahead and Drop all.
 - Report styles: each question carries a `<style>` tag picked from what
   you said (`src/style.rs`): the brief (the default: decisions, what needs
   you, costs, risks, what's next; no plumbing; 30-60 s out loud), the short
@@ -200,6 +225,14 @@ the GUI's Jarvis panel; when it can't talk, answers are toasts.
   --no-default-features --features streaming --example ears_probe --
   a.wav b.wav` prints each file's wake hits, transcript, confidence and
   voice similarity to the first.
+- Speaking up: `announce.rs`'s unit tests (the queue's order and
+  de-dupe, the gap and its chime, hold / resume, the 15-minute reminder,
+  away and muted summaries, all on a made-up clock) and
+  `tests/announce.rs` (through the app: a prompt before a done, "not
+  right now" then three more then "what you got?", the Held tab's
+  buttons, away against a real daemon's hub and back on a touch);
+  `tests/ears_fake.rs` has the spoken "not right now" in the follow-up
+  window and the wait for a gap.
 - `scripts/jarvis-shot.sh`: the GUI's panel under Xvfb.
 
 ## Windows manual checklist
@@ -317,3 +350,28 @@ Jarvis" on the last page, or start "Vibe Jarvis" from the Start menu).
     exclusive control", then start a recorder that uses it): grey icon
     and "only silence" / "couldn't open" in the Ears tab; close that app:
     it recovers by itself.
+
+### Speaking up (#211)
+
+30. Start a session on the server, then a fullscreen game (exclusive
+    fullscreen too) on the PC. When the session finishes its turn he
+    says "… is done, boss." in the headphones: the game keeps focus, no
+    window or taskbar flash, the frame rate doesn't stutter.
+31. Two sessions: one finishes while another waits for a permission
+    prompt (say something to him so both land while he talks): he says
+    the prompt first, then the done.
+32. On a voice call (or with someone talking in the room) when a session
+    finishes: he waits for a gap; if the talk goes on for 20 s, one soft
+    chime and still no words until a gap.
+33. Right after an announcement say "not right now" (no wake word): "Sure
+    thing, boss. I'll hold it." Let three more sessions finish: no words;
+    the panel's Held tab lists four, "Held since …". "Hey Jarvis, what
+    you got?": all four, the held one first. Hold again and wait 15
+    minutes: one soft chime, nothing more.
+34. Walk away from the PC for longer than the phone's idle time (Settings
+    > Notifications > Phone, away-only on): a session finishing gets no
+    words from him, the phone gets the push, the Held tab says you're
+    away. Come back and say "hey Jarvis": one summary of what came in.
+35. "Hey Jarvis, go quiet for an hour", then let two sessions finish:
+    nothing said. "Hey Jarvis, you can listen again" (hotkey): "While I
+    was quiet, boss: 2 things. …".

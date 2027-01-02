@@ -23,6 +23,9 @@
 //! - [`work`]: `find_work`, finding work by what it is about, and
 //!   [`transcripts`]: `search_transcripts`, when no card matches;
 //!   [`agents`]: `list_agents` / `read_agent`, sessions' sub-agents;
+//! - [`announce`]: speaking up on his own (a prompt waiting, a session
+//!   done, CI red), one at a time, and "not right now"; [`presence`]:
+//!   is the user there (the hosts' notifications hubs)?
 //! - [`tools`]: the tool registry and the read-only tools; [`mcp`]: the
 //!   `vibe-jarvis mcp` server Claude starts, which calls them over the pipe;
 //! - [`tray`]: the Windows tray icon, menu and Ask box;
@@ -32,6 +35,7 @@
 //!   instance, start with Windows, `jarvis.json`, the log file.
 
 pub mod agents;
+pub mod announce;
 pub mod app;
 pub mod autostart;
 pub mod brain;
@@ -47,6 +51,7 @@ pub mod instance;
 pub mod jobs;
 pub mod logging;
 pub mod mcp;
+pub mod presence;
 pub mod server;
 pub mod settings;
 pub mod snapshot;

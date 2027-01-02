@@ -98,6 +98,10 @@ pub enum Request {
     /// Mute the wake word for `minutes` (0: unmute). Push-to-talk still
     /// works while muted.
     Mute { minutes: u32 },
+    /// Out with what's held ("what you got?", the Held tab's button).
+    ResumeHeld,
+    /// Drop what's held and waiting, unsaid (the Held tab's button).
+    ClearHeld,
 }
 
 /// What the app sends.
@@ -165,8 +169,11 @@ pub struct Status {
     pub health: Health,
     pub hosts: Vec<HostView>,
     pub brain: BrainView,
-    /// Things Jarvis holds back to say later (filled by #211).
+    /// Things Jarvis has to say and holds back for now, in the order
+    /// he'll say them.
     pub held: Vec<HeldItem>,
+    /// Why they wait.
+    pub hold: HoldView,
     /// Background jobs (filled by #212).
     pub jobs: Vec<JobView>,
     /// The voice: its state and settings, and the choices for them.
@@ -344,6 +351,19 @@ pub enum BrainState {
     GaveUp,
     /// `claude` isn't installed.
     Missing,
+}
+
+/// Why [`Status::held`] waits.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct HoldView {
+    /// Unix milliseconds the user said "not right now"; 0: not held.
+    pub held_since_ms: u64,
+    /// The hold's reminder chime was given.
+    pub reminded: bool,
+    /// Why he keeps quiet otherwise ("you're away", "muted", "waiting for
+    /// a gap in the talk"); empty: he isn't.
+    pub quiet: String,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]

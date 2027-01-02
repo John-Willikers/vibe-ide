@@ -324,6 +324,80 @@ async fn voice_activity_is_seen_without_a_wake() {
         .await;
 }
 
+fn done(session: &str, title: &str) -> vibe_jarvis::snapshot::HostEvent {
+    vibe_jarvis::snapshot::HostEvent {
+        at_ms: vibe_client::jarvis::now_ms(),
+        kind: vibe_jarvis::snapshot::HostEventKind::SessionDone,
+        session_id: Some(session.into()),
+        project_id: None,
+        title: title.into(),
+        body: String::new(),
+        background: false,
+    }
+}
+
+fn notices(r: &Rig) -> Vec<String> {
+    r.conv()
+        .into_iter()
+        .filter(|(w, _)| *w == Who::Notice)
+        .map(|(_, t)| t)
+        .collect()
+}
+
+#[tokio::test]
+async fn he_waits_for_a_gap_in_the_talk_before_speaking_up() {
+    let (r, _e) = fake_rig(false).await;
+    // People talking (no wake word) for a while: ~5 s of it at 4x.
+    r.mic.play(&tone(OTHER_HZ, 0.08, 20.0));
+    let ears = r.jarvis.ears.clone().unwrap();
+    r.wait("voice activity", || {
+        ears.voice_active(Duration::from_millis(500))
+    })
+    .await;
+    r.jarvis.on_host_event("box", &done("s1", "Fix the parser"));
+    tokio::time::sleep(Duration::from_millis(1500)).await;
+    assert!(notices(&r).is_empty(), "{:#?}", r.conv());
+    assert_eq!(
+        r.jarvis.hub.status().hold.quiet,
+        "waiting for a gap in the talk"
+    );
+    // The gap: he speaks up.
+    r.wait("the announcement", || !notices(&r).is_empty()).await;
+    assert_eq!(notices(&r), ["Fix the parser is done, boss."]);
+    assert!(!ears.voice_active(Duration::from_secs(1)));
+}
+
+#[tokio::test]
+async fn not_right_now_is_heard_without_the_wake_word_and_hey_jarvis_what_you_got_resumes() {
+    let (r, e) = fake_rig(false).await;
+    r.jarvis.on_host_event("box", &done("s1", "Fix the parser"));
+    r.wait("the announcement", || notices(&r).len() == 1).await;
+    // He listens a moment after speaking up: no wake word needed.
+    r.wait_log("follow-up: listening").await;
+    e.will_hear("Not right now", 0.8);
+    r.mic.play(&talk(USER_HZ));
+    r.wait_said(Who::Jarvis, "I'll hold it").await;
+    r.wait_log("hold phrase").await;
+    r.jarvis.on_host_event("box", &done("s2", "Dale's sprites"));
+    r.wait("two held", || r.jarvis.hub.status().held.len() == 2)
+        .await;
+    r.wait_idle().await;
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    assert_eq!(notices(&r).len(), 1);
+    e.will_hear("A jarvis what you got", 0.8);
+    r.mic.play(&wake(USER_HZ));
+    r.wait("the rest", || notices(&r).len() == 3).await;
+    assert_eq!(
+        notices(&r)[1..],
+        [
+            "Fix the parser is done, boss.",
+            "Dale's sprites is done, boss."
+        ]
+    );
+    // The brain never heard those.
+    assert_eq!(answers(&r), 0, "{:#?}", r.conv());
+}
+
 #[tokio::test]
 async fn off_then_on_at_once_ends_listening() {
     let (r, _e) = fake_rig(false).await;
