@@ -289,7 +289,14 @@ async fn override_phrases_pick_the_tier() {
             .is_some_and(|j| j.state == JobState::Done)
     })
     .await;
-    assert_eq!(jobs_run(tmp.path()).last().unwrap().0, "claude-fable-5-1");
+    // (The Opus jobs may still be starting: their order isn't fixed.)
+    wait_for("three jobs run", || jobs_run(tmp.path()).len() == 3).await;
+    let models: Vec<String> = jobs_run(tmp.path()).into_iter().map(|r| r.0).collect();
+    assert_eq!(
+        models.iter().filter(|m| *m == "claude-fable-5-1").count(),
+        1,
+        "{models:?}"
+    );
     // No request at all: asks what.
     let tmp2 = tempfile::tempdir().unwrap();
     let (fresh, _ui) = started(tmp2.path()).await;

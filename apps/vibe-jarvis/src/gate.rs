@@ -614,5 +614,12 @@ mod tests {
         assert_eq!(g.said().subjects, ["session:b/2"]);
         g.failed("merge:x");
         assert_eq!(g.said().failed, Some(("merge:x".into(), 4)));
+        // What this turn's tools looked at is "it" from the next turn on,
+        // not in this one.
+        g.touched("session:c/3");
+        assert_eq!(g.said().subjects, ["session:b/2"]);
+        g.heard("merge it");
+        g.new_turn();
+        assert_eq!(g.said().subjects, ["session:c/3"]);
     }
 }

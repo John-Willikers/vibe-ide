@@ -293,8 +293,8 @@ pub fn fake_state(jarvis: &vibe_jarvis::app::Jarvis) -> PathBuf {
 pub fn scripted(jarvis: &vibe_jarvis::app::Jarvis, words: &str, script: &str) -> String {
     static N: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     let n = N.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-    std::fs::write(fake_state(jarvis).join(format!("script-{n}")), script).unwrap();
-    format!("{words} || script {n}")
+    std::fs::write(fake_state(jarvis).join(format!("script-s{n}")), script).unwrap();
+    format!("{words} || script s{n}")
 }
 
 /// [`brain_tool`] where the user's words ("what's new") don't ask for it:

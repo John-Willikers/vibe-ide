@@ -533,7 +533,7 @@ async fn words_added_mid_turn_go_into_the_running_claude_and_are_answered_in_tha
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn a_do_it_added_mid_turn_is_only_honoured_after_the_read_back() {
+async fn a_do_it_added_mid_turn_is_only_honoured_after_the_question() {
     setup_env();
     let tmp = tempfile::tempdir().unwrap();
     let state = daemon_with_echo_agent(&tmp.path().join("srv"));
@@ -565,25 +565,27 @@ async fn a_do_it_added_mid_turn_is_only_honoured_after_the_read_back() {
         .cloned()
         .expect("a session");
 
-    // "End it": held for "do it"; the user's "do it" comes while that
-    // turn still runs, and Claude confirms at once: refused.
+    // The brain wants to end it (the user didn't ask): held for their
+    // yes; the user's "do it" comes while that turn still runs, and
+    // Claude confirms at once: refused.
     let j = Arc::clone(&jarvis);
-    let q = format!(
-        r#"end it || holdwait 2 end_session {{"session": "{}"}}"#,
-        &sid[..8]
+    let q = scripted(
+        &jarvis,
+        "what's left on it?",
+        &format!(r#"holdwait 2 end_session {{"session": "{}"}}"#, &sid[..8]),
     );
     let asked = tokio::spawn(async move { j.ask(&q).await });
-    wait_for("the read-back held", || !jarvis.gate.pending().is_empty()).await;
+    wait_for("the question held", || !jarvis.gate.pending().is_empty()).await;
     let (_, err) = jarvis.ask("do it").await;
     assert!(!err);
     let (text, err) = asked.await.unwrap();
     assert!(!err, "{text}");
     assert!(
-        text.starts_with("confirm said (error): Refused: the user hasn't answered the read-back"),
+        text.starts_with("confirm said (error): Refused: the user hasn't answered the question"),
         "{text}"
     );
     assert!(slot.lock().sessions.contains_key(&sid));
-    // Their "do it" after the read-back: done.
+    // Their "do it" after the question: done.
     let (text, _) = jarvis.ask(r#"do it || tool confirm {"id": "c1"}"#).await;
     assert!(text.starts_with("confirm said: Ended"), "{text}");
 }
@@ -611,9 +613,10 @@ async fn a_job_result_turn_takes_no_added_words_and_cant_confirm() {
     assert!(text.starts_with("start_session said: Started"), "{text}");
     let sid = slot.lock().sessions.keys().next().cloned().unwrap();
     let (text, _) = jarvis
-        .ask(&format!(
-            r#"end it || tool end_session {{"session": "{}"}}"#,
-            &sid[..8]
+        .ask(&scripted(
+            &jarvis,
+            "what's left on it?",
+            &format!(r#"tool end_session {{"session": "{}"}}"#, &sid[..8]),
         ))
         .await;
     assert!(text.contains("confirm with id \"c1\""), "{text}");
@@ -798,7 +801,7 @@ async fn real_claude_streams_and_takes_added_words() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn a_risky_call_never_goes_on_in_the_background_so_its_read_back_is_heard_first() {
+async fn a_risky_call_never_goes_on_in_the_background_so_its_question_is_heard_first() {
     setup_env();
     let tmp = tempfile::tempdir().unwrap();
     let state = daemon_with_echo_agent(&tmp.path().join("srv"));
@@ -832,19 +835,20 @@ async fn a_risky_call_never_goes_on_in_the_background_so_its_read_back_is_heard_
     let wt = slot.lock().sessions[&sid].worktree_path.clone();
     std::fs::write(Path::new(&wt).join("tray.txt"), "fixed\n").unwrap();
 
-    // A merge (risky) waits for its read-back, in this turn; the user's
-    // "do it" while that turn runs confirms nothing.
+    // A merge (risky) the user didn't ask for waits for its question, in
+    // this turn; the user's "do it" while that turn runs confirms nothing.
     let j = Arc::clone(&jarvis);
-    let q = format!(
-        r#"merge it || holdwait 2 merge {{"session": "{}"}}"#,
-        &sid[..8]
+    let q = scripted(
+        &jarvis,
+        "how's the tray one?",
+        &format!(r#"holdwait 2 merge {{"session": "{}"}}"#, &sid[..8]),
     );
     let asked = tokio::spawn(async move { j.ask(&q).await });
     wait_for("the merge held", || !jarvis.gate.pending().is_empty()).await;
     let _ = jarvis.ask("do it").await;
     let (text, _) = asked.await.unwrap();
     assert!(
-        text.starts_with("confirm said (error): Refused: the user hasn't answered the read-back"),
+        text.starts_with("confirm said (error): Refused: the user hasn't answered the question"),
         "{text}"
     );
     assert!(jarvis.background.running().is_empty());
@@ -860,7 +864,7 @@ async fn a_risky_call_never_goes_on_in_the_background_so_its_read_back_is_heard_
             .any(|l| l.starts_with("merge goes on in the background")),
         "{log:#?}"
     );
-    // "Do it" after the read-back: merged.
+    // "Do it" after the question: merged.
     let id = jarvis.gate.pending()[0].id.clone();
     let (text, _) = jarvis
         .ask(&format!(r#"do it || tool confirm {{"id": "{id}"}}"#))

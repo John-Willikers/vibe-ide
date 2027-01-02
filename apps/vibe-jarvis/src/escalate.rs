@@ -5,10 +5,11 @@
 //!   the `escalate` tool's description and the system prompt) and picks a
 //!   [`Tier`]; [`score`] is the same rubric as code, for the debug log and
 //!   for anything else that has to weigh requests (the dispatcher idea).
-//! - [`Tier::Opus`] runs at once; [`Tier::Fable`] is only ever offered:
-//!   the app starts it after the user's yes ([`crate::jobs`]).
+//! - [`Tier::Opus`] runs at once; [`Tier::Fable`] starts at once only when
+//!   the user's own words asked for Fable ([`crate::authorize`]); else it
+//!   is offered and the app starts it after their yes ([`crate::jobs`]).
 //! - [`override_of`]: "think hard on this" (Opus) and "bring out Fable"
-//!   (Fable, still offered first) from the user's own words.
+//!   (Fable, started: they asked) from the user's own words.
 
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -505,8 +506,9 @@ pub fn is_no(text: &str) -> bool {
 pub const DESCRIPTION: &str = concat!(
     "Hand a hard request to a bigger model as a background job, with the same read-only tools. \
      tier \"opus\": the job starts at once; tell the user \"Let me chew on that, boss.\" and stop: \
-     the gist comes back to you when it's done. tier \"fable\": for the biggest jobs only; nothing \
-     runs yet, the user is asked first and the app starts it only on their yes. Give the request \
+     the gist comes back to you when it's done. tier \"fable\": for the biggest jobs only; it starts \
+     at once when the user asked for Fable by name, else nothing runs yet: the user is asked first \
+     and the app starts it only on their yes (the result says which). Give the request \
      in full (the job doesn't see this conversation) and a short reason.\n\n",
     rubric!()
 );

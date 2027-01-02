@@ -215,7 +215,7 @@ async fn a_quiet_spell_closes_it() {
             .panel()
             .debug
             .iter()
-            .any(|d| d.text.contains("went quiet: dropped 1 read-back(s)")),
+            .any(|d| d.text.contains("went quiet: dropped 1 question(s)")),
         "{:#?}",
         r.jarvis.hub.panel().debug
     );
@@ -773,26 +773,26 @@ async fn a_pause_mid_sentence_doesnt_split_the_line() {
 }
 
 #[tokio::test]
-async fn a_do_it_read_back_keeps_it_open_and_a_dismiss_drops_it() {
+async fn a_confirm_question_keeps_it_open_and_a_dismiss_drops_it() {
     let (r, e) = fake_rig(false).await;
     e.will_hear("A jarvis what's running", 0.8);
     r.mic.play(&wake(USER_HZ));
     r.wait_said(Who::Jarvis, "You asked: What's running").await;
-    // A risky action read back, waiting for "do it".
+    // A risky action asked about, waiting for a yes.
     let id = r
         .jarvis
         .gate
         .hold("merge", serde_json::json!({}), "Merge the parser branch");
     // The turn that read it back is over.
     r.jarvis.gate.turn_over();
-    // A line for someone else is the user's words, but no "do it".
+    // A line for someone else is the user's words, but no yes.
     say(&r, &e, "Hold on babe").await;
     r.wait_log("ignored: talking to someone else").await;
     let refused = r.jarvis.gate.confirm(&id).unwrap_err();
-    assert!(refused.contains("not \"do it\""), "{refused}");
-    // The brain would end it: the read-back is still pending.
+    assert!(refused.contains("not a yes"), "{refused}");
+    // The brain would end it: the question is still pending.
     say(&r, &e, "End Done boss.").await;
-    r.wait_log("the brain would end the conversation, but a \"do it\" is pending")
+    r.wait_log("the brain would end the conversation, but a confirm question is pending")
         .await;
     assert!(in_conv(&r));
     // "We're good": closed, and the read-back is dropped.
@@ -801,9 +801,8 @@ async fn a_do_it_read_back_keeps_it_open_and_a_dismiss_drops_it() {
     assert!(r.jarvis.gate.pending().is_empty());
     let log = r.jarvis.hub.panel().debug;
     assert!(
-        log.iter().any(|d| d
-            .text
-            .contains("dropped 1 read-back(s) waiting for \"do it\"")),
+        log.iter()
+            .any(|d| d.text.contains("dropped 1 question(s) waiting for a yes")),
         "{log:#?}"
     );
 }
