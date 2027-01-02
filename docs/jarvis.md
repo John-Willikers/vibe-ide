@@ -71,7 +71,8 @@ toasts.
     another verb ("end the Dale one" isn't a discard; "discard it" covers
     ending it), another or ambiguous target, more issues than named, a
     retry nobody asked for (after a failure, the same action needs your
-    words after it: "try again"). What the rule can't settle goes to a
+    words after it: "try again"). What the rule can't settle (and any risky tool
+    no rule knows, like a desktop action: `authorize::Family::Other`) goes to a
     one-off Haiku check (`claude -p --model haiku`, no tools, 3 s) that
     gets only your verbatim lines and the action's read-back and answers
     AUTHORIZED or NOT; an error or a slow answer is NOT (it asks). Fable is

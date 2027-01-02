@@ -653,13 +653,16 @@ pub fn action_of(
                 },
             )
         }
-        _ => (
+        crate::dispatch::START_ISSUE_WORK => (
             Family::StartWork,
             Target::Issues {
                 numbers: crate::dispatch::issues_arg(exact),
                 per_child: arg(exact, "mode") == Some("per_child"),
             },
         ),
+        // A risky tool no rule knows (the desktop's): the Haiku check
+        // decides, from the user's words and its read-back.
+        _ => (Family::Other, crate::authorize::Target::None),
     };
     crate::authorize::Action {
         tool: name.to_string(),

@@ -53,6 +53,9 @@ pub enum Family {
     /// A prompt or an answer with a risk in it ([`crate::gate::risky_text`]:
     /// "it deletes files"): the user's words must have the same risk.
     Risk(&'static str),
+    /// Any other risky tool (a new one, like the desktop's): no rule
+    /// knows its words, so only the Haiku check can say the user asked.
+    Other,
 }
 
 impl Family {
@@ -66,6 +69,7 @@ impl Family {
             Family::StartWork => "start work",
             Family::Fable => "Fable",
             Family::Risk(why) => why,
+            Family::Other => "do that",
         }
     }
 }
@@ -375,6 +379,9 @@ fn negated(w: &[String], i: usize) -> bool {
 
 /// Line `w` (its words) asks for `family`.
 pub fn has_family(w: &[String], line: &str, family: Family) -> bool {
+    if family == Family::Other {
+        return false;
+    }
     if let Family::Risk(why) = family {
         return crate::gate::risky_text(line) == Some(why) && !risk_negated(w);
     }
@@ -998,6 +1005,16 @@ mod tests {
         };
         assert!(yes(&r("have fable audit the whole codebase", &fable)));
         assert!(!yes(&r("audit the whole codebase", &fable)));
+
+        // A risky tool no rule knows (the desktop's): always the check.
+        let other = Action {
+            tool: "click".into(),
+            family: Family::Other,
+            target: Target::None,
+            readback: "Click Delete in Explorer".into(),
+        };
+        assert!(matches!(r("click delete", &other), Rule::Unsure(_)));
+        assert!(matches!(r("what's on screen?", &other), Rule::No(_)));
     }
 
     #[test]
