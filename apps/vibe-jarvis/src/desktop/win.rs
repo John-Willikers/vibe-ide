@@ -369,3 +369,20 @@ impl WindowBackend for Win32 {
         }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A look at the real desktop (no window is touched): `cargo test -p
+    /// vibe-jarvis --lib desktop::win -- --ignored --nocapture` on
+    /// Windows.
+    #[test]
+    #[ignore = "needs a real desktop"]
+    fn lists_the_desktop() {
+        let all = Win32.list().expect("EnumWindows");
+        let apps = crate::desktop::apps(&all, std::process::id());
+        eprintln!("{}", crate::desktop::list_text(&apps));
+        assert!(all.iter().all(|w| !w.title.trim().is_empty()));
+    }
+}
