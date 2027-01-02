@@ -224,6 +224,45 @@ pub fn option_label(
         .unwrap_or_else(|| fallback.to_string())
 }
 
+/// The Voice menu for an engine's `voices` (its default first) with
+/// `picked` chosen: the entries `(id, label)` (the default once, as
+/// "… (default)" with an empty id, then every other voice), the entry to
+/// check, and the button's label.
+pub fn voice_menu(
+    voices: &[vibe_client::jarvis::VoiceOption],
+    picked: &str,
+    fixed_list: bool,
+) -> (Vec<(String, String)>, String, String) {
+    let default = voices
+        .first()
+        .map(|o| format!("{} (default)", o.label))
+        .unwrap_or_else(|| "Default".into());
+    let mut entries = vec![(String::new(), default.clone())];
+    entries.extend(
+        voices
+            .iter()
+            .skip(1)
+            .map(|o| (o.id.clone(), o.label.clone())),
+    );
+    // The default picked by name is the default; so, with a fixed voice
+    // list (Kokoro), is a voice the engine no longer has (v0.19's "af"):
+    // the engine speaks its default. An ElevenLabs voice id pasted in may
+    // not be listed and is still used: it shows as itself.
+    let known = voices.iter().skip(1).any(|o| o.id == picked);
+    let is_default = voices.first().is_some_and(|d| d.id == picked);
+    let current = if picked.is_empty() || is_default || (!known && fixed_list) {
+        String::new()
+    } else {
+        picked.to_string()
+    };
+    let label = if current.is_empty() {
+        default
+    } else {
+        option_label(voices, &current, &current)
+    };
+    (entries, current, label)
+}
+
 /// `settings` with the speed one step (0.1) up or down, kept in range.
 pub fn step_speed(settings: &VoiceSettings, up: bool) -> VoiceSettings {
     let (lo, hi) = VoiceSettings::SPEEDS;
@@ -617,9 +656,11 @@ mod tests {
             voice_text(&v),
             "Voice: Downloading the Kokoro voice model… 40%"
         );
+        // From the 1.2× default.
         let s = VoiceSettings::default();
-        assert_eq!(step_speed(&s, true).speed, 1.1);
-        assert_eq!(step_speed(&step_speed(&s, false), false).speed, 0.8);
+        assert_eq!(s.speed, VoiceSettings::DEFAULT_SPEED);
+        assert_eq!(step_speed(&s, true).speed, 1.3);
+        assert_eq!(step_speed(&step_speed(&s, false), false).speed, 1.0);
         let fast = VoiceSettings {
             speed: 2.0,
             ..s.clone()
@@ -635,6 +676,58 @@ mod tests {
             "British man (George)"
         );
         assert_eq!(option_label(&opts, "", "Default"), "Default");
+    }
+
+    #[test]
+    fn the_voice_menu_lists_every_voice_once() {
+        let v = |id: &str, label: &str| vibe_client::jarvis::VoiceOption {
+            id: id.into(),
+            label: label.into(),
+        };
+        let voices = vec![
+            v("am_michael", "Michael (American man), grade C+"),
+            v("af_heart", "Heart (American woman), grade A"),
+            v("bm_george", "George (British man), grade C"),
+        ];
+        let (entries, current, label) = voice_menu(&voices, "", true);
+        assert_eq!(
+            entries,
+            [
+                (
+                    String::new(),
+                    "Michael (American man), grade C+ (default)".to_string()
+                ),
+                (
+                    "af_heart".to_string(),
+                    "Heart (American woman), grade A".to_string()
+                ),
+                (
+                    "bm_george".to_string(),
+                    "George (British man), grade C".to_string()
+                ),
+            ]
+        );
+        assert_eq!(current, "");
+        assert_eq!(label, "Michael (American man), grade C+ (default)");
+        // The default picked by name checks the default entry.
+        let (_, current, label) = voice_menu(&voices, "am_michael", true);
+        assert_eq!(current, "");
+        assert!(label.ends_with("(default)"));
+        let (_, current, label) = voice_menu(&voices, "bm_george", true);
+        assert_eq!(current, "bm_george");
+        assert_eq!(label, "George (British man), grade C");
+        // A stale voice (v0.19's "af") shows, and checks, the default.
+        let (_, current, label) = voice_menu(&voices, "af", true);
+        assert_eq!(current, "");
+        assert_eq!(label, "Michael (American man), grade C+ (default)");
+        // A pasted ElevenLabs id, not listed, is still the one used.
+        let (_, current, label) = voice_menu(&voices, "JBFqnCBsd6RMkjVDRZzb", false);
+        assert_eq!(current, "JBFqnCBsd6RMkjVDRZzb");
+        assert_eq!(label, "JBFqnCBsd6RMkjVDRZzb");
+        assert_eq!(
+            voice_menu(&[], "", true).0,
+            [(String::new(), "Default".into())]
+        );
     }
 
     #[test]

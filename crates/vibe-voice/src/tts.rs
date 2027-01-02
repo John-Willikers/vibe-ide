@@ -7,7 +7,7 @@
 //! ```no_run
 //! # fn main() -> vibe_voice::Result<()> {
 //! use vibe_voice::tts::OfflineTts;
-//! let dir = vibe_voice::models::TtsModel::KokoroEn.dir()?;
+//! let dir = vibe_voice::models::TtsModel::KokoroV1.dir()?;
 //! let tts = OfflineTts::kokoro(&dir)?;
 //! let rate = tts.sample_rate();
 //! tts.generate("Hello, boss.", 0, 1.0, |samples| {
@@ -322,15 +322,36 @@ pub enum Generated {
 }
 
 impl OfflineTts {
-    /// Load the Kokoro model in `dir`: `model*.onnx` (int8 preferred),
-    /// `voices.bin`, `tokens.txt` and an English lexicon
-    /// (`lexicon*.txt`; sherpa-onnx 2.x no longer bundles espeak-ng).
+    /// Load the Kokoro model in `dir` with its US English lexicon: see
+    /// [`Self::kokoro_with_lexicon`].
     pub fn kokoro(dir: &Path) -> Result<Self> {
+        Self::kokoro_with_lexicon(dir, None)
+    }
+
+    /// Load the Kokoro model in `dir`: `model*.onnx` (int8 preferred when
+    /// both are there), `voices.bin`, `tokens.txt` and an English lexicon:
+    /// `lexicon` (a file name in `dir`), else the first `lexicon*.txt`,
+    /// US English preferred (sherpa-onnx 2.x no longer bundles espeak-ng:
+    /// the lexicon is how words become phonemes). Kokoro v1.0 (the
+    /// multi-lang release) needs nothing more when only English lexicons
+    /// are given: no jieba `dict_dir`, no `lang`.
+    pub fn kokoro_with_lexicon(dir: &Path, lexicon: Option<&str>) -> Result<Self> {
         let started = std::time::Instant::now();
         let model = cstring(&find(dir, "model", ".onnx", ".int8.")?)?;
         let voices = cstring(&dir.join("voices.bin"))?;
         let tokens = cstring(&dir.join("tokens.txt"))?;
-        let lexicon = cstring(&find(dir, "lexicon", ".txt", "en-us")?)?;
+        let lexicon_path = match lexicon {
+            Some(name) if dir.join(name).is_file() => dir.join(name),
+            Some(name) => {
+                return Err(VoiceError::Config(format!(
+                    "no {name} in {}",
+                    dir.display()
+                )));
+            }
+            None => find(dir, "lexicon", ".txt", "us-en")
+                .or_else(|_| find(dir, "lexicon", ".txt", "en-us"))?,
+        };
+        let lexicon = cstring(&lexicon_path)?;
         for f in ["voices.bin", "tokens.txt"] {
             if !dir.join(f).is_file() {
                 return Err(VoiceError::Config(format!("no {f} in {}", dir.display())));
@@ -432,8 +453,12 @@ impl OfflineTts {
         // SAFETY: a valid TTS.
         let (rate, speakers) = unsafe { ((api.sample_rate)(ptr), (api.num_speakers)(ptr)) };
         log::info!(
-            "tts: loaded Kokoro from {} in {:?} ({rate} Hz, {speakers} voices)",
+            "tts: loaded Kokoro from {} with {} in {:?} ({rate} Hz, {speakers} voices)",
             dir.display(),
+            lexicon_path
+                .file_name()
+                .unwrap_or_default()
+                .to_string_lossy(),
             started.elapsed()
         );
         Ok(Self {
@@ -462,11 +487,41 @@ impl OfflineTts {
         text: &str,
         sid: u32,
         speed: f32,
+        on_chunk: impl FnMut(&[f32]) -> bool,
+    ) -> Result<Generated> {
+        self.run(text, None, sid, speed, on_chunk)
+    }
+
+    /// Speak Kokoro phonemes (as [`crate::g2p::Lexicon::phonemize`] makes
+    /// them, one codepoint per token) instead of text: nothing is looked
+    /// up, so no word is skipped. Kokoro splits what is longer than its
+    /// context (about 400 tokens) at a word or a mark.
+    pub fn generate_phonemes(
+        &self,
+        phonemes: &str,
+        sid: u32,
+        speed: f32,
+        on_chunk: impl FnMut(&[f32]) -> bool,
+    ) -> Result<Generated> {
+        let codepoints: Vec<i32> = phonemes.chars().map(|c| c as i32).collect();
+        if codepoints.is_empty() {
+            return Ok(Generated::Done);
+        }
+        self.run("", Some(&codepoints), sid, speed, on_chunk)
+    }
+
+    fn run(
+        &self,
+        text: &str,
+        codepoints: Option<&[i32]>,
+        sid: u32,
+        speed: f32,
         mut on_chunk: impl FnMut(&[f32]) -> bool,
     ) -> Result<Generated> {
         let text = CString::new(text.replace('\0', " "))
             .map_err(|_| VoiceError::Config("text with a NUL".into()))?;
         let null = ptr::null();
+        let lens = codepoints.map(|c| [c.len() as i32]);
         let config = sys::GenerationConfig {
             silence_scale: 0.2,
             speed: if speed.is_finite() && speed > 0.0 {
@@ -481,9 +536,9 @@ impl OfflineTts {
             reference_text: null,
             num_steps: 5,
             extra: null,
-            phoneme_codepoints: ptr::null(),
-            phoneme_codepoints_lens: ptr::null(),
-            phoneme_codepoints_num_sentences: 0,
+            phoneme_codepoints: codepoints.map_or(ptr::null(), <[i32]>::as_ptr),
+            phoneme_codepoints_lens: lens.as_ref().map_or(ptr::null(), |l| l.as_ptr()),
+            phoneme_codepoints_num_sentences: i32::from(codepoints.is_some()),
             tokens: ptr::null(),
             tokens_lens: ptr::null(),
             tokens_num_sentences: 0,
@@ -493,8 +548,8 @@ impl OfflineTts {
             stopped: false,
             chunks: 0,
         };
-        // SAFETY: valid TTS; `text`, `config` and `state` outlive the
-        // call; the result is destroyed once.
+        // SAFETY: valid TTS; `text`, `codepoints`, `lens`, `config` and
+        // `state` outlive the call; the result is destroyed once.
         let audio = unsafe {
             (self.api.generate)(
                 self.ptr,
@@ -563,6 +618,21 @@ mod tests {
         assert!(l.ends_with("lexicon-en-us.txt"));
     }
 
+    #[test]
+    fn a_lexicon_asked_for_must_be_there() {
+        let dir = tempfile::tempdir().unwrap();
+        for f in [
+            "model.onnx",
+            "voices.bin",
+            "tokens.txt",
+            "lexicon-us-en.txt",
+        ] {
+            std::fs::write(dir.path().join(f), b"x").unwrap();
+        }
+        let e = OfflineTts::kokoro_with_lexicon(dir.path(), Some("lexicon-gb-en.txt")).unwrap_err();
+        assert!(e.to_string().contains("lexicon-gb-en.txt"), "{e}");
+    }
+
     /// Speaks for real with the Kokoro model in `VIBE_TEST_KOKORO_DIR`
     /// (and the sherpa-onnx libraries the build put next to the test).
     #[test]
@@ -571,13 +641,14 @@ mod tests {
         let dir = PathBuf::from(std::env::var("VIBE_TEST_KOKORO_DIR").unwrap());
         let tts = OfflineTts::kokoro(&dir).unwrap();
         assert_eq!(tts.sample_rate(), 24_000);
-        assert!(tts.speakers() >= 11, "{}", tts.speakers());
+        // Kokoro v1.0: 54 voices.
+        assert!(tts.speakers() >= 54, "{}", tts.speakers());
         let mut chunks = 0;
         let mut samples = 0;
         let r = tts
             .generate(
                 "Two sessions need you, boss. The build on the server is green.",
-                9,
+                16,
                 1.0,
                 |s| {
                     chunks += 1;

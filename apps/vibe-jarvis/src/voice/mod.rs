@@ -8,6 +8,7 @@ pub mod engine;
 pub mod kokoro;
 pub mod output;
 pub mod speaker;
+pub mod text;
 
 use std::path::PathBuf;
 use std::sync::Arc;

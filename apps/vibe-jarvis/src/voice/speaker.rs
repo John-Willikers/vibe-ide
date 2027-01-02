@@ -1,7 +1,11 @@
 //! [`VoiceSpeaker`]: the [`Speaker`] that talks. Utterances queue up and
 //! are spoken one at a time on its own thread, through the engine picked
-//! in the [`VoiceSettings`] ([`super::engine::speak`]: a failing engine
-//! falls back to the local one) and played on the output device picked.
+//! in the [`VoiceSettings`] ([`super::engine::speak_chunks`]: a failing
+//! engine falls back to the local one) and played on the output device
+//! picked. The text is cleaned for the ear first ([`super::text`]) and
+//! made a sentence or two at a time, each queued to play as soon as it is
+//! made, so a long brief starts at once and the next sentence is ready
+//! before the current one ends.
 //! [`Speaker::stop`] cuts the current one short and drops the queue (the
 //! tray's "Stop talking", barge-in from #208).
 //!
@@ -15,8 +19,9 @@ use std::sync::{Arc, Condvar, Mutex};
 
 use vibe_client::jarvis::VoiceSettings;
 
-use super::engine::{Registry, SpeakOptions, TtsError, speak};
+use super::engine::{Registry, SpeakOptions, TtsError, speak_chunks};
 use super::output::{AudioOut, Playback};
+use super::text::{chunks, speakable};
 use crate::ui::{Speaker, Ui, lead, toast_text};
 
 /// What the speaker tells the core.
@@ -189,7 +194,7 @@ impl Drop for VoiceSpeaker {
 
 impl Speaker for VoiceSpeaker {
     fn say(&self, text: &str) {
-        let spoken = speech_text(text);
+        let spoken = speakable(text);
         if spoken.is_empty() {
             return;
         }
@@ -311,11 +316,14 @@ fn say_one(
         speed: settings.clamped_speed(),
     };
     let mut write_err = None;
-    let result = speak(
+    // Sentence by sentence: the first plays while the next is made.
+    let pieces = chunks(text);
+    let result = speak_chunks(
         &s.registry,
         &settings.engine,
-        text,
+        &pieces,
         &opts,
+        stop,
         &mut |pcm, rate| {
             if stop.load(Ordering::SeqCst) {
                 return false;
@@ -382,52 +390,12 @@ pub fn chime_samples() -> Vec<f32> {
     note(880.0, 0.22).chain(note(1318.5, 0.38)).collect()
 }
 
-/// `text` as it should be read out: no markdown marks, code or links.
-pub fn speech_text(text: &str) -> String {
-    let mut out = String::with_capacity(text.len());
-    for line in text.lines() {
-        let mut l = line.trim();
-        // Headings, bullets and quotes.
-        l = l.trim_start_matches('#').trim_start();
-        for p in ["- ", "* ", "• ", "> "] {
-            if let Some(rest) = l.strip_prefix(p) {
-                l = rest;
-            }
-        }
-        if l.is_empty() {
-            continue;
-        }
-        let words: Vec<String> = l
-            .split_whitespace()
-            .map(|w| {
-                if w.starts_with("http://") || w.starts_with("https://") {
-                    "a link".to_string()
-                } else {
-                    w.replace(['*', '`', '_'], "")
-                }
-            })
-            .filter(|w| !w.is_empty())
-            .collect();
-        if words.is_empty() {
-            continue;
-        }
-        if !out.is_empty() {
-            // Lines read as sentences.
-            if !out.ends_with(['.', '!', '?', ':', ';', ',']) {
-                out.push('.');
-            }
-            out.push(' ');
-        }
-        out.push_str(&words.join(" "));
-    }
-    out
-}
-
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
-    use crate::voice::engine::LOCAL_ENGINE;
     use crate::voice::engine::tests::FakeEngine;
+    use crate::voice::engine::{LOCAL_ENGINE, PcmSink, TtsEngine, VoiceChoice};
+    use crate::voice::text::PARAGRAPH_PAUSE_MS;
     use std::time::{Duration, Instant};
 
     /// A fake output: records samples; draining takes `drain_ms` (or until
@@ -603,6 +571,218 @@ pub(crate) mod tests {
         wait("spoken again", || r.local.said.lock().unwrap().len() == 2);
     }
 
+    /// An engine that makes a piece's audio in one go, but holds any piece
+    /// containing "Second" until the test lets it go.
+    struct GatedEngine {
+        made: Mutex<Vec<String>>,
+        gate: Mutex<bool>,
+        opened: Condvar,
+    }
+
+    impl TtsEngine for GatedEngine {
+        fn id(&self) -> &str {
+            LOCAL_ENGINE
+        }
+        fn label(&self) -> String {
+            "Gated".into()
+        }
+        fn voices(&self) -> Vec<VoiceChoice> {
+            Vec::new()
+        }
+        fn check(&self) -> Result<(), TtsError> {
+            Ok(())
+        }
+        fn synthesize(
+            &self,
+            text: &str,
+            _: &SpeakOptions,
+            sink: PcmSink<'_>,
+        ) -> Result<(), TtsError> {
+            if text.contains("Second") {
+                let mut open = self.gate.lock().unwrap();
+                while !*open {
+                    let (o, t) = self
+                        .opened
+                        .wait_timeout(open, Duration::from_secs(10))
+                        .unwrap();
+                    assert!(!t.timed_out(), "never let go");
+                    open = o;
+                }
+            }
+            self.made.lock().unwrap().push(text.to_string());
+            if sink(&[0.5; 1_000], 24_000) {
+                Ok(())
+            } else {
+                Err(TtsError::Stopped)
+            }
+        }
+    }
+
+    #[test]
+    fn speaking_starts_before_the_whole_text_is_made() {
+        let engine = Arc::new(GatedEngine {
+            made: Mutex::new(Vec::new()),
+            gate: Mutex::new(false),
+            opened: Condvar::new(),
+        });
+        let mut reg = Registry::new();
+        reg.register_engine(engine.clone());
+        let out = Arc::new(FakeOut::default());
+        let toasts = Arc::new(Toasts::default());
+        let speaker = VoiceSpeaker::new(reg, out.clone(), toasts, VoiceSettings::default());
+        speaker.say(
+            "**First** of all, the build on the server went green.\n\n\
+             Second, the Godot session is waiting on your review, boss.",
+        );
+        // The first sentence is playing (with its paragraph pause) while
+        // the second is still being made.
+        let pause = 24 * PARAGRAPH_PAUSE_MS as usize;
+        wait("first sentence played", || {
+            out.played.lock().unwrap().len() >= 1_000 + pause
+        });
+        assert!(speaker.is_speaking());
+        assert_eq!(
+            *engine.made.lock().unwrap(),
+            ["First of all, the build on the server went green."]
+        );
+        let first = out.played.lock().unwrap().len();
+        assert_eq!(first, 1_000 + pause);
+        *engine.gate.lock().unwrap() = true;
+        engine.opened.notify_all();
+        wait("all made", || engine.made.lock().unwrap().len() == 2);
+        wait("done", || !speaker.is_speaking());
+        assert_eq!(out.played.lock().unwrap().len(), first + 1_000);
+    }
+
+    #[test]
+    fn stop_between_sentences_drops_the_rest() {
+        let engine = Arc::new(GatedEngine {
+            made: Mutex::new(Vec::new()),
+            gate: Mutex::new(false),
+            opened: Condvar::new(),
+        });
+        let mut reg = Registry::new();
+        reg.register_engine(engine.clone());
+        let out = Arc::new(FakeOut {
+            drain_ms: 5_000,
+            ..Default::default()
+        });
+        let speaker = VoiceSpeaker::new(
+            reg,
+            out.clone(),
+            Arc::new(Toasts::default()),
+            VoiceSettings::default(),
+        );
+        speaker.say(
+            "First of all, the build on the server went green. Second, the Godot \
+             session is waiting. Third, nothing else needs you today.",
+        );
+        wait("first played", || !out.played.lock().unwrap().is_empty());
+        speaker.stop();
+        *engine.gate.lock().unwrap() = true;
+        engine.opened.notify_all();
+        wait("stopped", || !speaker.is_speaking());
+        // The held sentence finished making but wasn't played; the third
+        // was never made.
+        std::thread::sleep(Duration::from_millis(50));
+        assert!(engine.made.lock().unwrap().len() <= 2);
+        assert!(
+            !engine
+                .made
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|t| t.contains("Third"))
+        );
+    }
+
+    /// What was written, and when.
+    type Writes = Arc<Mutex<Vec<(Instant, Vec<f32>)>>>;
+
+    /// An output that keeps what was written and when.
+    #[derive(Default)]
+    struct TimedOut {
+        writes: Writes,
+    }
+
+    struct TimedPlayback(Writes);
+
+    impl Playback for TimedPlayback {
+        fn write(&mut self, samples: &[f32], _rate: u32) -> Result<(), String> {
+            self.0
+                .lock()
+                .unwrap()
+                .push((Instant::now(), samples.to_vec()));
+            Ok(())
+        }
+        fn drain(&mut self, _: &AtomicBool) -> Result<(), String> {
+            Ok(())
+        }
+        fn clear(&mut self) {}
+    }
+
+    impl AudioOut for TimedOut {
+        fn devices(&self) -> Vec<String> {
+            Vec::new()
+        }
+        fn open(&self, _: &str) -> Result<Box<dyn Playback>, String> {
+            Ok(Box::new(TimedPlayback(Arc::clone(&self.writes))))
+        }
+    }
+
+    /// The real thing: a markdown-laden brief through the cleaner, the
+    /// splitter, the lexicon and Kokoro v1.0 (in `VIBE_MODELS_DIR`). Prints
+    /// when the first sound was ready against the whole; writes the audio
+    /// to `VIBE_TEST_WAV` when set (for an ear, or Whisper).
+    #[test]
+    #[ignore = "needs Kokoro v1.0 in VIBE_MODELS_DIR"]
+    fn real_kokoro_streams_a_long_brief() {
+        use crate::voice::kokoro::KokoroEngine;
+        let kokoro = Arc::new(KokoroEngine::default());
+        kokoro.check().expect("Kokoro v1.0 in VIBE_MODELS_DIR");
+        let mut reg = Registry::new();
+        reg.register_engine(kokoro);
+        let out = Arc::new(TimedOut::default());
+        let writes = Arc::clone(&out.writes);
+        let speaker = VoiceSpeaker::new(
+            reg,
+            out,
+            Arc::new(Toasts::default()),
+            VoiceSettings::default(),
+        );
+        let brief = "## Where things stand\n\
+            - **Godot** (`AOS-Godot`): the refactor in `src/world/chunks.rs` is done and it wants your review on PR #214.\n\
+            - The server build for #212 failed twice (see https://github.com/x/y/actions/runs/1), so I asked Opus to dig in, e.g. the linker flags vs. the cache.\n\n\
+            Nothing else needs you right now. Grab a coffee, boss; I'll holler at 3:30 if anything changes.";
+        let t = Instant::now();
+        speaker.say(brief);
+        wait("speaking", || speaker.is_speaking());
+        let start = Instant::now();
+        while speaker.is_speaking() {
+            assert!(start.elapsed() < Duration::from_secs(120));
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        let w = writes.lock().unwrap();
+        let first = w[0].0 - t;
+        let last = w.last().unwrap().0 - t;
+        let samples: Vec<f32> = w.iter().flat_map(|(_, s)| s.iter().copied()).collect();
+        let secs = samples.len() as f32 / 24_000.0;
+        eprintln!(
+            "spoken: {:?}\nfirst sound ready after {first:?}; all made after {last:?}; \
+             {secs:.1}s of audio (real-time factor {:.2})",
+            speakable(brief),
+            last.as_secs_f32() / secs
+        );
+        assert!(first < last / 3, "{first:?} vs {last:?}");
+        if let Some(path) = std::env::var_os("VIBE_TEST_WAV") {
+            let pcm: Vec<i16> = samples
+                .iter()
+                .map(|s| (s.clamp(-1.0, 1.0) * i16::MAX as f32) as i16)
+                .collect();
+            std::fs::write(path, vibe_voice::encode_wav_i16(&pcm, 24_000, 1)).unwrap();
+        }
+    }
+
     #[test]
     fn voice_off_means_toasts() {
         let r = rig(
@@ -616,14 +796,5 @@ pub(crate) mod tests {
         wait("toasted", || r.toasts.0.lock().unwrap().len() == 1);
         assert!(r.local.said.lock().unwrap().is_empty());
         assert!(r.out.opened.lock().unwrap().is_empty());
-    }
-
-    #[test]
-    fn speech_text_drops_the_marks() {
-        assert_eq!(
-            speech_text("## Heads up\n- **two** sessions wait\n- see https://x.y/z\n\n`cargo` ok"),
-            "Heads up. two sessions wait. see a link. cargo ok"
-        );
-        assert_eq!(speech_text("  \n\n "), "");
     }
 }

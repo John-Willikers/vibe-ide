@@ -40,6 +40,7 @@ impl FakeEngine {
         })
     }
 
+    /// What it was asked to say: a piece (a sentence or two) at a time.
     fn said(&self) -> Vec<String> {
         self.said
             .lock()
@@ -47,6 +48,15 @@ impl FakeEngine {
             .iter()
             .map(|(t, _)| t.clone())
             .collect()
+    }
+
+    /// The pieces from the `from`th on, joined: what was heard.
+    fn spoken_from(&self, from: usize) -> String {
+        self.said().get(from..).unwrap_or_default().join(" ")
+    }
+
+    fn spoken(&self) -> String {
+        self.spoken_from(0)
     }
 }
 
@@ -208,12 +218,17 @@ async fn each_style_is_picked_spoken_and_shown_in_full() {
         "Full text (brief) on the server:\n- detail one (src/main.rs)\n- detail two"
     );
     assert!(has_debug(&jarvis, DebugKind::Brain, "style: the brief"));
-    wait_for("the brief spoken", || local.said().len() == 1).await;
-    let spoken = &local.said()[0];
+    let brief = "Here's the brief on the server, boss. One thing needs you. Next up is the merge.";
+    wait_for("the brief spoken", || local.spoken() == brief).await;
+    // Made a sentence or two at a time.
     assert_eq!(
-        spoken,
-        "Here's the brief on the server, boss. One thing needs you. Next up is the merge."
+        local.said(),
+        [
+            "Here's the brief on the server, boss.",
+            "One thing needs you. Next up is the merge."
+        ]
     );
+    let spoken = &local.spoken();
     // The panel has the full text, and what was said.
     let line = jarvis.hub.panel().conversation.last().cloned().unwrap();
     assert_eq!(line.who, Who::Jarvis);
@@ -221,6 +236,7 @@ async fn each_style_is_picked_spoken_and_shown_in_full() {
     assert_eq!(&line.spoken, spoken);
 
     // The short and skinny: two sentences.
+    let n = local.said().len();
     let full = ask(&jarvis, 2, "report the server, short and skinny").await;
     assert!(full.starts_with("Full text (short)"), "{full}");
     assert!(has_debug(
@@ -228,18 +244,30 @@ async fn each_style_is_picked_spoken_and_shown_in_full() {
         DebugKind::Brain,
         "style: the short and skinny"
     ));
-    wait_for("the short one spoken", || local.said().len() == 2).await;
-    assert_eq!(sentences(&local.said()[1]), 2, "{}", local.said()[1]);
+    wait_for("the short one spoken", || {
+        local.spoken_from(n).ends_with("That's the whole of it.")
+    })
+    .await;
+    assert_eq!(
+        sentences(&local.spoken_from(n)),
+        2,
+        "{}",
+        local.spoken_from(n)
+    );
 
     // Tell me more: a drill into what was named.
+    let n = local.said().len();
     let full = ask(&jarvis, 3, "report the merge. Tell me more about it").await;
     assert!(full.starts_with("Full text (more)"), "{full}");
     assert!(has_debug(&jarvis, DebugKind::Brain, "style: tell me more"));
-    wait_for("the drill-down spoken", || local.said().len() == 3).await;
+    wait_for("the drill-down spoken", || {
+        local.spoken_from(n).ends_with("And on.")
+    })
+    .await;
     assert!(
-        local.said()[2].starts_with("More about the merge"),
+        local.spoken_from(n).starts_with("More about the merge"),
         "{}",
-        local.said()[2]
+        local.spoken_from(n)
     );
 
     // The brain got the tag each time.
@@ -276,7 +304,7 @@ async fn a_failing_engine_falls_back_to_the_local_one_silently() {
     .await;
     assert_eq!(jarvis.hub.status().voice.settings.engine, "cloud");
     ask(&jarvis, 1, "report the build").await;
-    wait_for("spoken locally", || local.said().len() == 1).await;
+    wait_for("spoken locally", || !local.said().is_empty()).await;
     assert!(cloud.said().is_empty());
     // The local engine gets its own default voice, not the cloud's.
     assert_eq!(local.said.lock().unwrap()[0].1.voice, "");
@@ -389,7 +417,17 @@ async fn a_long_brief_can_be_stopped_from_the_tray_and_the_panel() {
         .await
         .unwrap();
     wait_for("stopped again", || !jarvis.hub.is_speaking()).await;
-    assert_eq!(local.said().len(), 2);
+    // Two briefs begun (each a piece or two), nothing after them.
+    let begun = local.said();
+    assert_eq!(
+        begun
+            .iter()
+            .filter(|s| s.starts_with("Here's the brief"))
+            .count(),
+        2,
+        "{begun:?}"
+    );
+    assert!(begun.len() <= 4, "{begun:?}");
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -437,7 +475,11 @@ async fn voice_settings_are_shown_changed_and_kept() {
     assert_eq!(kept.voice.voice, "bright");
     assert_eq!(kept.voice.speed, 2.0);
     ask(&jarvis, 1, "report the plan").await;
-    wait_for("spoken", || local.said().len() == 1).await;
+    wait_for("spoken", || {
+        local.spoken().ends_with("Next up is the merge.")
+    })
+    .await;
+    let spoken = local.said().len();
     let opts = local.said.lock().unwrap()[0].1.clone();
     assert_eq!(opts.voice, "bright");
     assert_eq!(opts.speed, 2.0);
@@ -460,7 +502,7 @@ async fn voice_settings_are_shown_changed_and_kept() {
         ui.toasts_with("Here's the brief on the queue") == 1
     })
     .await;
-    assert_eq!(local.said().len(), 1);
+    assert_eq!(local.said().len(), spoken);
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -486,10 +528,7 @@ async fn escalations_and_job_gists_are_spoken() {
     let (a, is_error) = jarvis.ask(&q).await;
     assert!(!is_error, "{a}");
     assert!(a.contains(chew), "{a}");
-    wait_for("the chew spoken", || {
-        local.said().first().is_some_and(|s| s.contains(chew))
-    })
-    .await;
+    wait_for("the chew spoken", || local.spoken().contains(chew)).await;
     // The job's gist comes back and is spoken too.
     wait_for("the gist spoken", || {
         local
