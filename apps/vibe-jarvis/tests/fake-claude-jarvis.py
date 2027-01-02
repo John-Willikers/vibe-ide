@@ -24,6 +24,9 @@ Each user message is `<context>...</context>\\n\\n<style>S</style>\\n<question>`
                      more = "More about ABOUT: ..." (drilling into ABOUT)
   <job-result ...>   (a finished job's result) answer "Here's the gist,
                      boss: <the result's first paragraph>"
+  WORDS || ANY       the user said WORDS; do ANY of the above
+                     (a job whose request has "AFTER: tool A {json} ;; tool B
+                     {json}": its result turn calls those tools)
   anything else      answer "You asked: <question>"
 
 Started with `--output-format json` it is the gist-card writer instead
@@ -182,6 +185,10 @@ def call_tool(n, i, name, args):
 
 def turn(n, line):
     ctx, q = question_of(line)
+    # "WORDS || SCRIPT": the user's words (what the app's gate hears) and
+    # what to do (the script below).
+    if " || " in q:
+        q = q.split(" || ", 1)[1].strip()
     out({"type": "system", "subtype": "init", "model": "claude-sonnet-5", "session_id": "fake", "cwd": os.getcwd()})
     if q == "crash always":
         sys.exit(3)
@@ -247,7 +254,16 @@ def turn(n, line):
         return
     if q.startswith("<job-result"):
         body = q.split("Result:\n", 1)[-1].split("\n</job-result>", 1)[0]
-        say(f"msg_{n}", "Here's the gist, boss: " + body.strip().split("\n\n")[0])
+        # "AFTER: tool A {json} ;; tool B {json}" in the job's request: the
+        # brain calls those while reading the result (a job-result turn).
+        extra = ""
+        req_line = next((l for l in q.split("\n") if l.startswith("Request: ")), "")
+        if "AFTER: " in req_line:
+            for k, call in enumerate(req_line.split("AFTER: ", 1)[1].split(" ;; ")):
+                name, _, raw = call.strip()[5:].strip().partition(" ")
+                text, is_error = call_tool(n, k, name, json.loads(raw) if raw.strip() else {})
+                extra += f"\n{name} said{' (error)' if is_error else ''}: {text}"
+        say(f"msg_{n}", "Here's the gist, boss: " + body.strip().split("\n\n")[0] + extra)
         result()
         return
     say(f"msg_{n}", "You asked: " + q)

@@ -2,9 +2,11 @@
 
 Jarvis is a tray app that keeps a connection to every Vibe IDE host you
 use (the hosts on the GUI's Connect screen) and answers questions about
-what's going on there. It reads only (#206): it can't start,
-stop or change anything. It answers out loud (#207) with the full text in
-the GUI's Jarvis panel; when it can't talk, answers are toasts.
+what's going on there, and acts on it (#210): it starts, stops and
+answers sessions and opens the GUI on a project at once, and reads risky
+actions back until you say "do it". It answers out loud (#207) with the
+full text in the GUI's Jarvis panel; when it can't talk, answers are
+toasts.
 
 ## How it fits together
 
@@ -32,6 +34,35 @@ the GUI's Jarvis panel; when it can't talk, answers are toasts.
   (`list_hosts`, `list_projects`, `session_status`, `read_last_answer`,
   `host_load`, `escalate`, `find_work`, `search_transcripts`,
   `list_agents`, `read_agent`) run in the app, over its local pipe.
+- Hands (#210): the write tools `start_session`, `stop_session`,
+  `answer_prompt` (a permission prompt gets yes/no, a chat its message, a
+  console its keys), `end_session` (the branch is kept), `discard_branch`,
+  `merge` and `open_gui`, sending the client messages the GUI sends
+  (`src/actions.rs`). The app enforces the tiers (`src/gate.rs`), not just
+  the prompt: read-only and everyday actions (start, stop, answer a plain
+  prompt, open) run at once; risky ones (end, discard, merge, or a prompt /
+  answer that deletes files, force-pushes or resets) don't run: the tool
+  returns a read-back and a confirmation id, and `confirm(id)` runs it only
+  when your next words after the read-back are "do it" ("yeah", Claude
+  confirming on its own, or "do it" to a newer question are refused). A
+  Fable offer and a read-back each keep their own answer: it goes to the
+  newer question, and words that answered an offer confirm nothing. Write
+  tools only run while the brain answers your own words: never in the turn
+  where it reads a job's result, nor for another pipe client. A confirmed
+  answer goes to exactly the permission prompt that was read back (refused
+  if it's gone), and a plain yes never allows a prompt that turned risky
+  meanwhile. Every action, its tier and its confirmation is in the
+  Debug log (kind "action").
+- Project map (`src/projects.rs`): which host each project is on, from
+  each host's project list (on connect, every minute, when a session names
+  an unknown project, and once more when a name isn't found); it's in the
+  brain's context. "Open vibe-ide" finds the server; a project on two hosts
+  gets "Which host?".
+- `open_gui`: a GUI already watching the pipe gets `Event::Open` and
+  switches (another host: it reconnects there first); else Jarvis starts
+  `vibe-gui --remote <host> --project <name>` (`--wsl <distro>` /
+  `--state-dir <dir>` for the other hosts), with `--session <id>` or
+  `--new-session [--prompt <text>]` when asked.
 - Escalation (#212): Sonnet scores each request by the rubric in
   `src/escalate.rs` (`escalate::RUBRIC`; `escalate::score` is the same
   rubric as code) and hands hard ones to `escalate`. Opus
@@ -233,6 +264,11 @@ the GUI's Jarvis panel; when it can't talk, answers are toasts.
   buttons, away against a real daemon's hub and back on a touch);
   `tests/ears_fake.rs` has the spoken "not right now" in the follow-up
   window and the wait for a gap.
+- Hands: `tests/hands.rs`, `tests/actions.rs`,
+  `tests/projects.rs`, `tests/open_gui.rs`: the write tools, "do it",
+  "Which host?", launch-or-switch.
+- `cargo test -p vibe-gui --no-default-features --lib cli`: `--project` and
+  friends, parsing back what Jarvis builds.
 - `scripts/jarvis-shot.sh`: the GUI's panel under Xvfb.
 
 ## Trying a dev build (the Run button)
@@ -399,3 +435,19 @@ Jarvis" on the last page, or start "Vibe Jarvis" from the Start menu).
 35. "Hey Jarvis, go quiet for an hour", then let two sessions finish:
     nothing said. "Hey Jarvis, you can listen again" (hotkey): "While I
     was quiet, boss: 2 things. …".
+### Hands (#210), with the GUI closed and then open
+
+36. "Work on AOS-Godot" (a project only on the PC): with the GUI closed it
+    starts on "This computer" and opens AOS-Godot; with the GUI open on the
+    server it switches to This computer and opens it. The Debug log shows
+    `open_gui (everyday): running`.
+37. "Open vibe-ide": the GUI opens (or switches to) the server's vibe-ide.
+    A project on both hosts: Jarvis asks which host first.
+38. "Start a session on vibe-ide to fix the tray icon": it starts on the
+    server at once (no read-back); the GUI shows it.
+39. "Merge the Dale one": Jarvis reads it back and asks for "do it";
+    "yeah" doesn't merge; "do it" does. Same for "end it" and "discard
+    the branch".
+40. From a terminal: `vibe-gui.exe --remote <server> --project vibe-ide
+    --new-session --prompt "say hi"` opens the project and starts the
+    session.

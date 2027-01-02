@@ -25,7 +25,7 @@ pub struct Config {
     pub exe: PathBuf,
     /// The local `vibed` (for "This computer").
     pub vibed: PathBuf,
-    /// The GUI, started by "Open panel" when none runs.
+    /// The GUI, started by "Open panel" and `open_gui` when none runs.
     pub gui: Option<PathBuf>,
     /// Which hosts to watch.
     pub hosts: HostSource,
@@ -106,6 +106,8 @@ pub struct Jarvis {
     pub gists: Arc<crate::gists::GistStore>,
     /// The voice (when [`Config::voice`] is set).
     pub voice: Option<Arc<VoiceSpeaker>>,
+    /// Risky actions waiting for "do it", and what the user last said.
+    pub gate: crate::gate::Gate,
     /// Background Opus / Fable jobs.
     pub jobs: Arc<crate::jobs::Jobs>,
     /// The ears (when [`Config::ears`] is set).
@@ -196,6 +198,7 @@ impl Jarvis {
             brain,
             gists,
             voice,
+            gate: crate::gate::Gate::default(),
             jobs,
             ears: cfg_ears,
             announcer,
@@ -458,8 +461,13 @@ impl Jarvis {
 
     /// The user's `text` (already in the conversation): the answer.
     async fn answer(&self, text: &str) -> (String, bool) {
+        // Before anything: the gate hears every line, typed or spoken (a
+        // "do it" confirms the read-back the brain then confirms).
+        self.gate.heard(text);
         // "Not right now" / "what you got?" about what he brought up.
         if let Some(reply) = self.on_hold_phrase(text) {
+            // Those words were about the announcer: they confirm nothing.
+            self.gate.spend();
             if reply.is_empty() {
                 return ("Here's what I held, boss.".into(), false);
             }
@@ -467,14 +475,22 @@ impl Jarvis {
             return (reply, false);
         }
         // The answer to "want it?" (a Fable offer, a retry): the app's
-        // own gate, the brain isn't asked.
-        if let Some(reply) = self.jobs.answer(text) {
+        // own gate, the brain isn't asked. Unless a risky action was
+        // read back after that offer: the answer is about that one.
+        let readback_newer = match (self.gate.latest_hold(), self.jobs.offer_at()) {
+            (Some(hold), Some(offer)) => hold > offer,
+            _ => false,
+        };
+        if !readback_newer && let Some(reply) = self.jobs.answer(text) {
+            // Those words answered the offer: they confirm nothing else.
+            self.gate.spend();
             self.hub.jarvis_said(&reply);
             return (reply, false);
         }
         // "Think hard on this" / "bring out Fable": the user picked the
         // tier; the brain isn't asked (Fable is still only offered).
         if let Some(o) = crate::escalate::override_of(text) {
+            self.gate.spend();
             let reply = self.escalate_override(o);
             self.hub.jarvis_said(&reply);
             return (reply, false);
@@ -483,7 +499,7 @@ impl Jarvis {
         let style = crate::style::Style::detect(text);
         self.hub
             .debug(DebugKind::Brain, &format!("style: {}", style.label()), "");
-        let answer = self.brain.ask_styled(text, style).await;
+        let answer = self.brain.ask_user(text, style).await;
         // What an escalation made during the turn has to say, whatever
         // the brain's own words (spoken too: "Let me chew on that").
         let lines = self.jobs.take_turn_lines();
@@ -588,6 +604,18 @@ impl Jarvis {
                 }
                 crate::hub::clip(&text, crate::tools::MAX_RESULT)
             })
+        } else if crate::actions::is_action(name) {
+            crate::actions::call(
+                &self.pool,
+                &self.gate,
+                &self.hub,
+                self.cfg.gui.as_deref(),
+                self.brain.in_user_turn(),
+                name,
+                args,
+            )
+            .await
+            .map(|t| crate::hub::clip(&t, crate::tools::MAX_RESULT))
         } else {
             crate::tools::call(&self.pool, name, args).await
         };

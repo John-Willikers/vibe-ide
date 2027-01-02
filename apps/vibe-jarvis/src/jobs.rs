@@ -318,6 +318,13 @@ impl Jobs {
         self.lock().pending.as_ref().map(|p| p.job.clone())
     }
 
+    /// When the question waiting for a yes was asked (none waiting:
+    /// `None`). The app compares it with the last "do it" read-back
+    /// ([`crate::gate::Gate::latest_hold`]): an answer is about the newer.
+    pub fn offer_at(&self) -> Option<Instant> {
+        self.lock().pending.as_ref().map(|p| p.at)
+    }
+
     /// The user said `text`: when Jarvis is waiting for a yes, this is the
     /// answer. A yes starts (or retries) the job, a no drops it; either way
     /// the reply is what Jarvis says (the brain isn't asked). Anything else

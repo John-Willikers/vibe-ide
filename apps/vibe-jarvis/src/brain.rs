@@ -70,7 +70,16 @@ about it. Several close matches: ask which one, naming each by what it is about 
 dialogue one or the Dale sprite one?\"), and answer once they say. No match: say so and offer to \
 search the full conversations with search_transcripts.
 - Sub-agents: list_agents shows what a session's sub-agents are doing; read_agent reads one.
-- Your tools only read. You can't start, stop, merge or change anything yet: if asked, say so.
+- You can act too: start_session, stop_session, answer_prompt and open_gui (\"open vibe-ide\", \
+\"work on AOS-Godot\": Vibe IDE on that project, on the host it's on) run at once when the user \
+asks for them (a plain \"yeah\" to your \"shall I?\" is enough). Risky actions (end_session, \
+discard_branch, merge, or a prompt or answer that deletes files or force-pushes) don't run: the \
+tool answers NOT DONE YET with a read-back and a confirmation id. Read it back to the user in \
+one sentence and ask them to say \"do it\". Only when their next words are \"do it\", call \
+confirm with that id; never call confirm in the same turn as the read-back, and never on \
+\"yeah\" or \"sure\". If a tool asks \"Which host?\" or \"Which one?\", ask the user; never guess.
+- If you're not sure what the user said, or which session or project they mean, ask (\"Say \
+again?\"); never act on a guess.
 - If a host is down, say so and answer about the others. Never make up sessions, projects or \
 numbers.
 - Hard requests: score them by the rubric below. Answer easy ones yourself; hand hard ones to \
@@ -286,6 +295,18 @@ pub struct Brain {
     /// [`set_missing`](Self::set_missing) ran).
     checked: std::sync::atomic::AtomicBool,
     generation: AtomicU64,
+    /// The question being answered now is the user's ([`Brain::ask_user`]),
+    /// not a job's result: only then may the write tools run.
+    user_turn: std::sync::atomic::AtomicBool,
+}
+
+/// Clears [`Brain::user_turn`] when the turn ends, however it ends.
+struct TurnFlag<'a>(&'a std::sync::atomic::AtomicBool);
+
+impl Drop for TurnFlag<'_> {
+    fn drop(&mut self) {
+        self.0.store(false, Ordering::SeqCst);
+    }
 }
 
 /// Stderr lines kept for error messages.
@@ -304,6 +325,7 @@ impl Brain {
             missing: Mutex::new(None),
             checked: std::sync::atomic::AtomicBool::new(false),
             generation: AtomicU64::new(0),
+            user_turn: std::sync::atomic::AtomicBool::new(false),
         })
     }
 
@@ -378,16 +400,39 @@ impl Brain {
         }
     }
 
-    /// Answer `question`, in the style it asks for ([`Style::detect`]).
+    /// Whether the brain is answering the user's own words right now
+    /// (the write tools' gate checks it: a job-result turn can't act).
+    pub fn in_user_turn(&self) -> bool {
+        self.user_turn.load(Ordering::SeqCst)
+    }
+
+    /// Answer the user's `question` in `style`: a turn in which the write
+    /// tools may run ([`in_user_turn`](Self::in_user_turn)).
+    pub async fn ask_user(self: &Arc<Self>, question: &str, style: Style) -> Result<Reply, String> {
+        self.ask_as(question, style, true).await
+    }
+
+    /// Answer `question` (not the user's words: a job's result), in the
+    /// style it asks for ([`Style::detect`]). The write tools refuse
+    /// during it.
     pub async fn ask(self: &Arc<Self>, question: &str) -> Result<Reply, String> {
         self.ask_styled(question, Style::detect(question)).await
     }
 
-    /// Answer `question` in `style`.
+    /// Answer `question` (not the user's words) in `style`.
     pub async fn ask_styled(
         self: &Arc<Self>,
         question: &str,
         style: Style,
+    ) -> Result<Reply, String> {
+        self.ask_as(question, style, false).await
+    }
+
+    async fn ask_as(
+        self: &Arc<Self>,
+        question: &str,
+        style: Style,
+        user: bool,
     ) -> Result<Reply, String> {
         if let Some(text) = self
             .missing
@@ -398,6 +443,10 @@ impl Brain {
             return Err(text);
         }
         let mut slot = self.proc.lock().await;
+        // Set once this turn holds the process (a job's turn queued behind
+        // it never sees it), cleared when it ends.
+        self.user_turn.store(user, Ordering::SeqCst);
+        let _turn = TurnFlag(&self.user_turn);
         let mut retried = false;
         loop {
             if let Some(msg) = self.gave_up_message(true) {

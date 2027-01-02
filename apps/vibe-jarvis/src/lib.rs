@@ -26,14 +26,17 @@
 //! - [`announce`]: speaking up on his own (a prompt waiting, a session
 //!   done, CI red), one at a time, and "not right now"; [`presence`]:
 //!   is the user there (the hosts' notifications hubs)?
-//! - [`tools`]: the tool registry and the read-only tools; [`mcp`]: the
-//!   `vibe-jarvis mcp` server Claude starts, which calls them over the pipe;
+//! - [`tools`]: the tool registry and the read-only tools; [`actions`]:
+//!   the write tools, behind [`gate`]'s "do it"; [`projects`]: which
+//!   host a project is on; [`mcp`]: the `vibe-jarvis mcp` server Claude
+//!   starts, which calls them over the pipe;
 //! - [`tray`]: the Windows tray icon, menu and Ask box;
 //! - [`voice`]: the text-to-speech engines and the speaker; [`ears`]:
 //!   the always-on microphone, wake word, push-to-talk and voice check;
 //! - [`instance`], [`autostart`], [`settings`], [`logging`]: single
 //!   instance, start with Windows, `jarvis.json`, the log file.
 
+pub mod actions;
 pub mod agents;
 pub mod announce;
 pub mod app;
@@ -43,6 +46,7 @@ pub mod claude_check;
 pub mod context;
 pub mod ears;
 pub mod escalate;
+pub mod gate;
 pub mod gist_writer;
 pub mod gists;
 pub mod hosts;
@@ -52,6 +56,7 @@ pub mod jobs;
 pub mod logging;
 pub mod mcp;
 pub mod presence;
+pub mod projects;
 pub mod server;
 pub mod settings;
 pub mod snapshot;

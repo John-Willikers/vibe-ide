@@ -104,6 +104,10 @@ pub fn render(hosts: &[std::sync::Arc<Slot>], held: &[HeldItem], now: &str) -> S
             ));
         }
     }
+    // Which host each project is on ("open vibe-ide": the server).
+    if let Some(line) = crate::projects::context_line(hosts) {
+        out.push_str(&line);
+    }
     if !sessions.is_empty() {
         out.push_str("Running sessions:\n");
         let n = sessions.len();
