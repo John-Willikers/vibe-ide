@@ -8,7 +8,7 @@
 //! They're kept and logged, and Jarvis speaks up about some of them
 //! ([`crate::announce`]).
 
-use vibe_proto::{ChatEvent, NotifyKind, ServerMsg, SessionStatus};
+use vibe_proto::{AgentEvent, ChatEvent, NotifyKind, ServerMsg, SessionStatus};
 
 use crate::hosts::{MAX_EVENTS, SlotState};
 
@@ -58,6 +58,16 @@ impl HostEvent {
             format!("{what}: {} ({})", self.title, crate::hub::clip(body, 200))
         }
     }
+}
+
+/// A permission prompt waiting in a chat session
+/// (`AgentEvent::PermissionAsk`, pushed to every client until answered).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PermissionAsk {
+    pub session_id: String,
+    pub request_id: String,
+    pub tool_name: String,
+    pub summary: String,
 }
 
 /// A sub-agent running in one of the host's sessions.
@@ -128,6 +138,7 @@ pub fn apply_events(s: &mut SlotState, msg: ServerMsg) -> (Vec<String>, bool, Ve
                 ));
             }
             if matches!(info.status, SessionStatus::Ended) {
+                s.permissions.retain(|_, p| p.session_id != info.id);
                 s.sessions.remove(&info.id);
             } else {
                 s.sessions.insert(info.id.clone(), info);
@@ -170,6 +181,33 @@ pub fn apply_events(s: &mut SlotState, msg: ServerMsg) -> (Vec<String>, bool, Ve
             push_event(s, ev, &mut notes, &mut new);
             false
         }
+        ServerMsg::AgentEvent { session_id, event } => match event {
+            AgentEvent::PermissionAsk {
+                request_id,
+                tool_name,
+                summary,
+            } => {
+                notes.push(format!(
+                    "permission asked in {}: {tool_name} {summary}",
+                    name_of(s, &session_id)
+                ));
+                s.permissions.insert(
+                    request_id.clone(),
+                    PermissionAsk {
+                        session_id,
+                        request_id,
+                        tool_name,
+                        summary,
+                    },
+                );
+                false
+            }
+            AgentEvent::PermissionResolved { request_id, .. } => {
+                s.permissions.remove(&request_id);
+                false
+            }
+            _ => false,
+        },
         ServerMsg::ChatEvent {
             session_id, event, ..
         } => match event {
@@ -371,6 +409,34 @@ pub(crate) mod tests {
             ServerMsg::SessionUpdated(session("s1", "Fix the parser", SessionStatus::Ended)),
         );
         assert!(s.sessions.is_empty());
+    }
+
+    #[test]
+    fn permission_prompts_are_kept_until_resolved() {
+        let mut s = SlotState::default();
+        apply(
+            &mut s,
+            ServerMsg::AgentEvent {
+                session_id: "s1".into(),
+                event: AgentEvent::PermissionAsk {
+                    request_id: "r1".into(),
+                    tool_name: "Bash".into(),
+                    summary: "rm -rf build".into(),
+                },
+            },
+        );
+        assert_eq!(s.permissions["r1"].summary, "rm -rf build");
+        apply(
+            &mut s,
+            ServerMsg::AgentEvent {
+                session_id: "s1".into(),
+                event: AgentEvent::PermissionResolved {
+                    request_id: "r1".into(),
+                    allow: true,
+                },
+            },
+        );
+        assert!(s.permissions.is_empty());
     }
 
     #[test]

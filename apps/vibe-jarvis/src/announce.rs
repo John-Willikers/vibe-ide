@@ -589,6 +589,48 @@ impl Announcer {
     pub fn poke(&self) {
         self.wake.notify_one();
     }
+
+    /// The brain's context section for what he last brought up
+    /// ([`spoke_up_section`]).
+    pub fn context_section(&self) -> String {
+        spoke_up_section(self.desk().last(), vibe_client::jarvis::now_ms())
+    }
+}
+
+/// How long what he last brought up stays in the brain's context.
+pub const SPOKE_UP_FRESH_MS: u64 = 10 * 60 * 1000;
+
+/// The brain's context lines for `last` (what he last said on his own,
+/// and when), while fresh: so "yeah, allow it" or "tell me more" right
+/// after an announcement is about it. A prompt waiting names its session,
+/// for `answer_prompt`.
+pub fn spoke_up_section(last: Option<&(Item, u64)>, now_ms: u64) -> String {
+    let Some((item, at)) = last else {
+        return String::new();
+    };
+    if now_ms.saturating_sub(*at) > SPOKE_UP_FRESH_MS {
+        return String::new();
+    }
+    let mut out = format!(
+        "You last spoke up on your own at {}: \"{}\"",
+        crate::context::clock(*at),
+        brief(item)
+    );
+    match (&item.session_id, item.kind) {
+        (Some(sid), Kind::Prompt) => out.push_str(&format!(
+            " (session id {} on host key {}). If the user's words answer it (\"yeah, allow it\", \
+             \"no\", or what to tell it), call answer_prompt with that session and their words.\n",
+            crate::context::short_id(sid),
+            item.host
+        )),
+        (Some(sid), _) => out.push_str(&format!(
+            " (session id {} on host key {}).\n",
+            crate::context::short_id(sid),
+            item.host
+        )),
+        (None, _) => out.push('\n'),
+    }
+    out
 }
 
 /// `item` in a few words, for a summary ("Fix the parser is done").
@@ -988,6 +1030,29 @@ mod tests {
 
     fn item(kind: Kind, subject: &str, at_ms: u64) -> Item {
         Item::new(kind, "box", subject, subject, at_ms)
+    }
+
+    #[test]
+    fn the_last_prompt_he_spoke_up_about_is_in_the_context_while_fresh() {
+        let mut it = item(Kind::Prompt, "s2", 1_000);
+        it.session_id = Some("abcdef1234".into());
+        it.name = "The tavern".into();
+        it.host = "box".into();
+        let last = (it, 1_000);
+        let s = spoke_up_section(Some(&last), 61_000);
+        assert!(s.contains("\"Boss, The tavern is waiting on you.\""), "{s}");
+        assert!(s.contains("(session id abcdef12 on host key box)"), "{s}");
+        assert!(s.contains("call answer_prompt"), "{s}");
+        // Stale, or nothing said: nothing.
+        assert_eq!(
+            spoke_up_section(Some(&last), 1_000 + SPOKE_UP_FRESH_MS + 1),
+            ""
+        );
+        assert_eq!(spoke_up_section(None, 0), "");
+        // A done isn't answered.
+        let mut done = last.clone();
+        done.0.kind = Kind::Done;
+        assert!(!spoke_up_section(Some(&done), 2_000).contains("answer_prompt"));
     }
 
     #[test]

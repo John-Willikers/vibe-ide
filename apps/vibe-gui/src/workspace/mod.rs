@@ -652,9 +652,22 @@ impl Workspace {
         let Some(id) = self.pending_reveal.clone() else {
             return;
         };
-        if self.sessions.iter().any(|s| s.id == id) {
+        // A whole id, or (from `--session`, Jarvis) its first 8+ characters.
+        let full = self
+            .sessions
+            .iter()
+            .find(|s| s.id == id)
+            .or_else(|| {
+                let mut near = self
+                    .sessions
+                    .iter()
+                    .filter(|s| id.len() >= 8 && s.id.starts_with(&id));
+                near.next().filter(|_| near.next().is_none())
+            })
+            .map(|s| s.id.clone());
+        if let Some(full) = full {
             self.pending_reveal = None;
-            self.select_session(id, cx);
+            self.select_session(full, cx);
         } else if self.planners.iter().any(|s| s.id == id) {
             self.pending_reveal = None;
             self.show_mode(MainMode::Plan, cx);

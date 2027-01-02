@@ -269,6 +269,15 @@ impl Hub {
         }
     }
 
+    /// Ask the GUIs watching to open `req` ("work on AOS-Godot"). False
+    /// when none watches (start one instead).
+    pub fn open_project(&self, req: vibe_client::jarvis::OpenProject) -> bool {
+        if self.tx.receiver_count() == 0 {
+            return false;
+        }
+        self.tx.send(Event::Open(req)).is_ok()
+    }
+
     /// A panel request waiting for a GUI ([`show_panel`](Self::show_panel)),
     /// taken.
     pub fn take_panel_request(&self) -> bool {
