@@ -105,7 +105,7 @@ async fn client(stream: vibe_ipc::Stream, jarvis: Arc<Jarvis>) {
                 let jarvis = Arc::clone(&jarvis);
                 let tx = tx.clone();
                 tokio::spawn(async move {
-                    let (text, is_error) = jarvis.tool(&name, &args).await;
+                    let (text, is_error) = jarvis.tool_call(&name, &args).await;
                     let _ = tx.send(Event::ToolResult { id, text, is_error });
                 });
             }

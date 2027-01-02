@@ -375,8 +375,15 @@ impl Jarvis {
         let Some(ears) = self.ears.clone() else {
             return;
         };
+        // "End of speech → first sound" is timed from the end of the
+        // speech (the text came `latency` after it).
+        let heard = std::time::Instant::now()
+            .checked_sub(std::time::Duration::from_secs_f32(
+                u.latency.clamp(0.0, 30.0),
+            ))
+            .unwrap_or_else(std::time::Instant::now);
         let users = self.users_line(&ears, &u);
-        if users && !self.act(&ears, &u).await {
+        if users && !self.act(&ears, &u, heard).await {
             // The user's words, taken here (a dismiss, a hold phrase, a
             // line for someone else, "Say again?"): they confirm nothing
             // the brain read back.
@@ -452,7 +459,12 @@ impl Jarvis {
 
     /// A line of the user's: what to do about it. True when the brain
     /// heard it (else the words were taken here).
-    async fn act(self: &Arc<Self>, ears: &Arc<Ears>, u: &Utterance) -> bool {
+    async fn act(
+        self: &Arc<Self>,
+        ears: &Arc<Ears>,
+        u: &Utterance,
+        heard: std::time::Instant,
+    ) -> bool {
         let log = |text: &str, detail: &str| self.hub.debug(DebugKind::Ears, text, detail);
         let in_conv = u.trigger == Trigger::Conversation || ears.control.in_conversation();
         // A call: the wake word or the hotkey (it opens a conversation).
@@ -579,8 +591,17 @@ impl Jarvis {
             }
             addressee::Verdict::ToMe => {}
         }
-        // One brain turn at a time; a conversation line waiting for its
-        // turn is dropped if the conversation closed meanwhile.
+        // While a turn of the user's runs, their words go straight into
+        // it.
+        if !(u.trigger == Trigger::Conversation && !ears.control.in_conversation())
+            && let Some(_turn) = self.try_add(&text, heard)
+        {
+            log("accepted (into the running turn)", &text);
+            self.open_conversation(u);
+            return true;
+        }
+        // Else one brain turn at a time; a conversation line waiting for
+        // its turn is dropped if the conversation closed meanwhile.
         let _turn = ears.turn_lock.lock().await;
         if u.trigger == Trigger::Conversation && !ears.control.in_conversation() {
             log("ignored: the conversation closed", &text);
@@ -588,7 +609,7 @@ impl Jarvis {
         }
         log("accepted", &text);
         self.open_conversation(u);
-        let turn = self.converse(&text).await;
+        let turn = self.converse_at(&text, heard).await;
         if turn.end {
             match self.pending_question() {
                 Some(why) => log(

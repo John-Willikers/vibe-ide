@@ -148,9 +148,289 @@ pub fn split_reply(text: &str) -> Split {
     }
 }
 
+/// The spoken part of a reply while the brain is still writing it: fed
+/// the text as it comes ([`push`](Self::push)), it gives back the
+/// sentences of the `<spoken>` part as soon as each is complete, so the
+/// first one is said while the rest is written. Text outside `<spoken>`
+/// (the full answer for the panel) is never given; `<end/>` comes off. A
+/// reply may be several messages (one before a tool call, one after):
+/// each [`next_message`](Self::next_message) ends the last one.
+#[derive(Debug, Default, Clone)]
+pub struct SpokenStream {
+    buf: String,
+    inside: bool,
+    /// Bytes given from the current message.
+    given: usize,
+}
+
+/// Most of a message's spoken part said as it comes: past it (Sonnet
+/// left `</spoken>` out, say) the rest is the panel's.
+pub const MAX_STREAMED: usize = 1200;
+
+/// The end marker's forms ([`crate::ears::conversation::END`]).
+const END_FORMS: [&str; 2] = ["<end/>", "<end />"];
+
+impl SpokenStream {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// More text of the current message: the sentences it completed
+    /// (joined; `None`: none yet).
+    pub fn push(&mut self, text: &str) -> Option<String> {
+        self.buf.push_str(text);
+        let mut out = Vec::new();
+        loop {
+            if !self.inside {
+                if let Some(i) = self.buf.find(OPEN) {
+                    self.buf.drain(..i + OPEN.len());
+                    self.inside = true;
+                    continue;
+                }
+                // Not spoken: dropped, but for what may be the start of
+                // the tag.
+                let keep = partial_tail(&self.buf, &[OPEN]);
+                self.buf.drain(..self.buf.len() - keep);
+                break;
+            }
+            // The close tag, or a blank line (the spoken part is one
+            // paragraph: past one, `</spoken>` was left out).
+            let close = match (self.buf.find(CLOSE), self.buf.find("\n\n")) {
+                (Some(c), Some(b)) if b < c => Some((b, 2)),
+                (Some(c), _) => Some((c, CLOSE.len())),
+                (None, Some(b)) => Some((b, 2)),
+                (None, None) => None,
+            };
+            if let Some((i, n)) = close {
+                out.push(clean(&self.buf[..i]));
+                self.buf.drain(..i + n);
+                self.inside = false;
+                continue;
+            }
+            // Hold back what may be the start of `</spoken>` or `<end/>`.
+            let hold = partial_tail(&self.buf, &[CLOSE, END_FORMS[0], END_FORMS[1]]);
+            let ready = &self.buf[..self.buf.len() - hold];
+            if let Some(cut) = last_boundary(ready) {
+                out.push(clean(&self.buf[..cut]));
+                self.buf.drain(..cut);
+            }
+            break;
+        }
+        self.capped(joined(out))
+    }
+
+    /// `text`, unless the message gave [`MAX_STREAMED`] already: then
+    /// nothing more of it is given (cut at a sentence).
+    fn capped(&mut self, text: Option<String>) -> Option<String> {
+        let text = text?;
+        if self.given + text.len() > MAX_STREAMED {
+            self.inside = false;
+            self.buf.clear();
+            self.given = MAX_STREAMED;
+            return None;
+        }
+        self.given += text.len() + 1;
+        Some(text)
+    }
+
+    /// The current message ended (a tool call, or the reply): what was
+    /// left of its spoken part.
+    pub fn next_message(&mut self) -> Option<String> {
+        let rest = if self.inside {
+            clean(&self.buf)
+        } else {
+            String::new()
+        };
+        self.buf.clear();
+        self.inside = false;
+        let rest = self.capped(joined(vec![rest]));
+        self.given = 0;
+        rest
+    }
+}
+
+fn joined(parts: Vec<String>) -> Option<String> {
+    let parts: Vec<String> = parts.into_iter().filter(|p| !p.is_empty()).collect();
+    (!parts.is_empty()).then(|| parts.join(" "))
+}
+
+/// `s` trimmed, without the end marker.
+fn clean(s: &str) -> String {
+    END_FORMS
+        .iter()
+        .fold(s.to_string(), |t, f| t.replace(f, ""))
+        .trim()
+        .to_string()
+}
+
+/// How many bytes at the end of `s` could be the start of one of `tags`.
+fn partial_tail(s: &str, tags: &[&str]) -> usize {
+    let mut keep = 0;
+    for tag in tags {
+        for n in (1..tag.len()).rev() {
+            if n > keep && s.ends_with(&tag[..n]) {
+                keep = n;
+                break;
+            }
+        }
+    }
+    keep
+}
+
+/// Where the last complete sentence in `s` ends (a byte index): after a
+/// line break, or after `.`/`!`/`?`/`…` (and closing quotes) followed by
+/// a space and a word that starts a sentence. Not after an abbreviation
+/// ("Dr.") or a single letter ("J.").
+fn last_boundary(s: &str) -> Option<usize> {
+    let chars: Vec<(usize, char)> = s.char_indices().collect();
+    let mut best = None;
+    for (k, &(i, c)) in chars.iter().enumerate() {
+        if c == '\n' {
+            best = Some(i + 1);
+            continue;
+        }
+        if !matches!(c, '.' | '!' | '?' | '…') {
+            continue;
+        }
+        // Past closing quotes and brackets.
+        let mut j = k + 1;
+        while j < chars.len() && matches!(chars[j].1, '"' | '”' | '\'' | ')' | '.' | '!' | '?') {
+            j += 1;
+        }
+        let end = chars.get(j).map_or(s.len(), |&(b, _)| b);
+        // A space, then the next word's first letter.
+        let mut n = j;
+        while n < chars.len() && chars[n].1 == ' ' {
+            n += 1;
+        }
+        if n == j || n >= chars.len() {
+            continue;
+        }
+        let next = chars[n].1;
+        if !(next.is_uppercase() || next.is_ascii_digit() || matches!(next, '"' | '“' | '(')) {
+            continue;
+        }
+        if c == '.' {
+            let word = s[..i]
+                .rsplit(|ch: char| ch.is_whitespace())
+                .next()
+                .unwrap_or("")
+                .trim_start_matches(['"', '“', '(']);
+            let stem = word.to_lowercase();
+            let letter = stem.chars().count() == 1 && stem.chars().all(char::is_alphabetic);
+            if letter || crate::voice::text::ABBREVIATIONS.contains(&stem.as_str()) {
+                continue;
+            }
+        }
+        best = Some(end);
+    }
+    best
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Feed `pieces` one by one: what came out after each.
+    fn stream(pieces: &[&str]) -> Vec<Option<String>> {
+        let mut s = SpokenStream::new();
+        let mut out: Vec<Option<String>> = pieces.iter().map(|p| s.push(p)).collect();
+        out.push(s.next_message());
+        out
+    }
+
+    #[test]
+    fn an_unclosed_spoken_part_stops_at_a_blank_line_or_the_cap() {
+        let out = stream(&[
+            "<spoken>Server's fine. The PC",
+            " is busy.\n\nFull: details. More.",
+        ]);
+        assert_eq!(
+            out,
+            [
+                Some("Server's fine.".to_string()),
+                Some("The PC is busy.".to_string()),
+                None,
+            ]
+        );
+        let long = "This is a sentence of some length. ".repeat(60);
+        let mut s = SpokenStream::new();
+        let said = s.push(&format!("<spoken>{long}")).unwrap_or_default();
+        let rest = s.push(&long);
+        assert!(
+            said.len() <= MAX_STREAMED && rest.is_none(),
+            "{}",
+            said.len()
+        );
+        // The next message starts afresh.
+        assert_eq!(s.next_message(), None);
+        assert_eq!(
+            s.push("<spoken>Hi there.</spoken>"),
+            Some("Hi there.".into())
+        );
+    }
+
+    #[test]
+    fn the_spoken_part_comes_out_a_sentence_at_a_time() {
+        let out = stream(&[
+            "<spo",
+            "ken>Checking the server",
+            ", one sec. It",
+            "'s fine.",
+            " Two sessions run",
+            ".</spo",
+            "ken>\n\nFull: the server is fine.",
+        ]);
+        assert_eq!(
+            out,
+            [
+                None,
+                None,
+                Some("Checking the server, one sec.".to_string()),
+                None,
+                Some("It's fine.".to_string()),
+                // Held back: it may be the start of the close tag.
+                None,
+                Some("Two sessions run.".to_string()),
+                None,
+            ]
+        );
+        // Abbreviations and single letters don't end a sentence; a line
+        // break does; the end marker comes off.
+        let out = stream(&[
+            "<spoken>Dr. Smith called J. Doe. Then",
+            " left.\nDone<end/>",
+        ]);
+        assert_eq!(
+            out,
+            [
+                Some("Dr. Smith called J. Doe.".to_string()),
+                Some("Then left.".to_string()),
+                Some("Done".to_string()),
+            ]
+        );
+        // No <spoken>: nothing is said as it comes.
+        assert!(
+            stream(&["Just text. More text. "])
+                .iter()
+                .all(Option::is_none)
+        );
+        // A message after a tool call: its own spoken part.
+        let mut s = SpokenStream::new();
+        assert_eq!(s.push("<spoken>On it.</spoken>"), Some("On it.".into()));
+        assert_eq!(s.next_message(), None);
+        assert_eq!(
+            s.push("<spoken>Server's up. </spoken>\n\nAll of it."),
+            Some("Server's up.".into())
+        );
+        // "2.5" isn't a sentence end; a lowercase next word isn't either.
+        let mut s = SpokenStream::new();
+        assert_eq!(s.push("<spoken>It took 2.5 minutes. ok then "), None);
+        assert_eq!(
+            s.next_message(),
+            Some("It took 2.5 minutes. ok then".into())
+        );
+    }
 
     #[test]
     fn styles_are_picked_from_the_question() {

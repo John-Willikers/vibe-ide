@@ -32,7 +32,25 @@ Each user message is `<context>...</context>\\n\\n<style>S</style>\\n<question>`
   WORDS || ANY       the user said WORDS; do ANY of the above
                      (a job whose request has "AFTER: tool A {json} ;; tool B
                      {json}": its result turn calls those tools)
+  stream TEXT        Sonnet writing: "<spoken>TEXT</spoken>\n\nFull: TEXT" as text
+                     deltas a word at a time, 0.15 s apart
+  work SECS TEXT     reply first ("On it, checking now."), a tool call for
+                     SECS taking more user messages sent meanwhile (folded
+                     in), then "Done with TEXT. You added: A; B."
+  holdwait SECS TOOL {json}
+                     call TOOL (a risky one: held), take more messages for
+                     SECS, and on a "do it" among them call confirm at once
+  fail after more    wait for a message sent mid-turn, then a result with
+                     is_error
+  crash after more   wait for a message sent mid-turn, then exit (the first
+                     time: the retry then answers "Back on my feet: <q>")
   anything else      answer "You asked: <question>"
+
+A message that is only <added>WORDS</added> (the brain's words added
+mid-turn) is the question WORDS. With --replay-user-messages each user
+message taken is echoed back (as Claude Code does); --fake-delay=MS makes
+every answer wait MS first. Messages sent while a turn runs (outside a
+work / holdwait window) are answered after it, as turns of their own.
 
 Started with `--output-format json` it is the gist-card writer instead
 (see gist_writer() below): one prompt on stdin, one card out (it logs
@@ -62,16 +80,100 @@ being --fake-state=DIR (or $FAKE_JARVIS_STATE); every job appends
 """
 
 import json
+import queue
 import re
 import os
 import subprocess
 import sys
+import threading
+import time
 
 ARGS = sys.argv[1:]
 STATE = os.environ.get("FAKE_JARVIS_STATE", "")
 for _a in ARGS:
     if _a.startswith("--fake-state="):
         STATE = _a.split("=", 1)[1]
+
+
+# With --replay-user-messages each user message read is echoed back (as
+# Claude Code 2.1.280 does, when it takes it).
+REPLAY = "--replay-user-messages" in ARGS
+# --fake-delay=MS: every brain answer waits this long first.
+DELAY = 0.0
+for _a in ARGS:
+    if _a.startswith("--fake-delay="):
+        DELAY = int(_a.split("=", 1)[1]) / 1000.0
+
+# stdin lines, read on a thread: a turn can take messages sent mid-turn.
+INBOX = queue.Queue()
+
+
+def read_stdin():
+    while True:
+        line = sys.stdin.readline()
+        if not line:
+            INBOX.put(None)
+            return
+        INBOX.put(line)
+
+
+def replay(line):
+    """Echo a user message taken (like --replay-user-messages)."""
+    if not REPLAY:
+        return
+    msg = json.loads(line)
+    out({"type": "user", "message": msg["message"], "isReplay": True, "parent_tool_use_id": None, "session_id": "fake"})
+
+
+def take_more(secs):
+    """User messages sent within `secs` (mid-turn), taken and replayed:
+    their text. A line that isn't a user message is left for later."""
+    got = []
+    until = time.time() + secs
+    while True:
+        left = until - time.time()
+        if left <= 0:
+            return got
+        try:
+            line = INBOX.get(timeout=left)
+        except queue.Empty:
+            return got
+        if line is None:
+            INBOX.put(None)
+            return got
+        if '"control_request"' in line:
+            out({"type": "control_response", "response": {"subtype": "success"}})
+            continue
+        replay(line)
+        got.append(text_of(line))
+
+
+def text_of(line):
+    msg = json.loads(line)
+    return "".join(b.get("text", "") for b in msg["message"]["content"] if b.get("type") == "text").strip()
+
+
+def stream_say(mid, pieces, gap):
+    """An assistant message whose text comes as `pieces` of deltas, `gap`
+    seconds apart (like --include-partial-messages)."""
+    se({"type": "message_start", "message": {"id": mid, "model": "claude-sonnet-5", "type": "message", "role": "assistant", "content": []}})
+    se({"type": "content_block_start", "index": 0, "content_block": {"type": "text", "text": ""}})
+    for p in pieces:
+        se({"type": "content_block_delta", "index": 0, "delta": {"type": "text_delta", "text": p}})
+        time.sleep(gap)
+    out({"type": "assistant", "message": {"id": mid, "model": "claude-sonnet-5", "content": [{"type": "text", "text": "".join(pieces)}]}, "parent_tool_use_id": None})
+    se({"type": "content_block_stop", "index": 0})
+    se({"type": "message_stop"})
+
+
+def fake_tool(n, i, name):
+    """A tool call shown (not run): its use and an empty result."""
+    mid = f"msg_{n}_{i}"
+    tid = f"toolu_{n}_{i}"
+    se({"type": "message_start", "message": {"id": mid, "model": "claude-sonnet-5", "type": "message", "role": "assistant", "content": []}})
+    out({"type": "assistant", "message": {"id": mid, "model": "claude-sonnet-5", "content": [{"type": "tool_use", "id": tid, "name": "mcp__vibe-jarvis__" + name, "input": {}}]}, "parent_tool_use_id": None})
+    se({"type": "message_stop"})
+    return tid
 
 
 def out(obj):
@@ -159,6 +261,9 @@ def question_of(line):
     if q.startswith("<style>") and "</style>" in q:
         STYLE, q = q[len("<style>"):].split("</style>", 1)
         q = q.strip()
+    # More words sent mid-turn (the brain's <added> message).
+    if q.startswith("<added>"):
+        q = q[len("<added>"):].split("</added>", 1)[0].strip()
     return ctx, q
 
 
@@ -196,6 +301,59 @@ def turn(n, line):
     if " || " in q:
         words, q = (x.strip() for x in q.split(" || ", 1))
     out({"type": "system", "subtype": "init", "model": "claude-sonnet-5", "session_id": "fake", "cwd": os.getcwd()})
+    replay(line)
+    if DELAY:
+        time.sleep(DELAY)
+    if q.lower().startswith("stream "):
+        # Sonnet writing: the spoken part first, word by word (0.15 s
+        # apart), then the full text.
+        text = q[len("stream "):].strip()
+        words = text.split(" ")
+        pieces = ["<spo", "ken>"] + [w + " " for w in words[:-1]] + [words[-1], "</spo", "ken>\n\nFull: " + text]
+        stream_say(f"msg_{n}", pieces, 0.15)
+        result()
+        return
+    if q.lower().startswith("work "):
+        # Reply first, then tool work for SECS taking more words from the
+        # user, then the answer to all of it:
+        #   work SECS TEXT
+        secs, _, text = q[len("work "):].partition(" ")
+        stream_say(f"msg_{n}", ["<spoken>On it, ", "checking now.</spoken>"], 0.02)
+        tid = fake_tool(n, 1, "list_hosts")
+        added = take_more(float(secs))
+        out({"type": "user", "message": {"role": "user", "content": [{"tool_use_id": tid, "type": "tool_result", "content": "ok", "is_error": False}]}, "parent_tool_use_id": None})
+        extra = (" You added: " + "; ".join(a.split("</added>")[0].split("<added>")[-1].strip() for a in added) + ".") if added else ""
+        answer = f"Done with {text}.{extra}"
+        stream_say(f"msg_{n}_end", [f"<spoken>{answer}</spoken>", f"\n\nFull: {answer}"], 0.02)
+        result()
+        return
+    if q.lower().startswith("holdwait "):
+        # A risky tool (held for "do it"), then SECS taking more words; a
+        # "do it" among them: confirm in this same turn.
+        #   holdwait SECS TOOL {json}
+        secs, _, rest = q[len("holdwait "):].partition(" ")
+        name, _, raw = rest.strip().partition(" ")
+        text, _ = call_tool(n, 0, name, json.loads(raw) if raw.strip() else {})
+        m = re.search(r'confirm with id "(\w+)"', text)
+        added = take_more(float(secs))
+        if m and any("do it" in a.lower() for a in added):
+            ctext, cerr = call_tool(n, 1, "confirm", {"id": m.group(1)})
+            say(f"msg_{n}_end", f"confirm said{' (error)' if cerr else ''}: {ctext}")
+        else:
+            say(f"msg_{n}_end", f"{name} said: {text}")
+        result()
+        return
+    if q.startswith("crash after more"):
+        # Crash once more words came in (the first time; then answer).
+        marker = os.path.join(STATE, "crashed-more") if STATE else ""
+        if not marker or not os.path.exists(marker):
+            take_more(5)
+            if marker:
+                open(marker, "w").close()
+            sys.exit(3)
+        say(f"msg_{n}", "Back on my feet: " + q)
+        result()
+        return
     if q == "crash always":
         sys.exit(3)
     if q == "crash":
@@ -206,6 +364,11 @@ def turn(n, line):
             sys.exit(3)
         say(f"msg_{n}", "Back on my feet, boss.")
         result()
+        return
+    if q == "fail after more":
+        # A failure once more words came in.
+        take_more(5)
+        result(is_error=True, text="Overloaded: try again later")
         return
     if q == "fail":
         result(is_error=True, text="Invalid API key · Please run /login")
@@ -284,7 +447,6 @@ def turn(n, line):
         return
     if q.lower().startswith("slow "):
         # A brain turn that takes a while.
-        import time
         time.sleep(4)
         say(f"msg_{n}", "You asked: " + q)
         result()
@@ -367,7 +529,6 @@ def job(model, line):
             f.write(json.dumps({"model": model, "request": req, "argv": ARGS}) + "\n")
     out({"type": "system", "subtype": "init", "model": model, "session_id": "job", "cwd": os.getcwd()})
     if "slow" in req:
-        import time
         time.sleep(1.5)
     if "crash" in req:
         sys.stderr.write("boom\n")
@@ -413,10 +574,11 @@ if __name__ == "__main__":
     if STATE:
         with open(os.path.join(STATE, "starts"), "a") as f:
             f.write(json.dumps(ARGS) + "\n")
+    threading.Thread(target=read_stdin, daemon=True).start()
     n = 0
     while True:
-        line = sys.stdin.readline()
-        if not line:
+        line = INBOX.get()
+        if line is None:
             break
         if '"control_request"' in line:
             out({"type": "control_response", "response": {"subtype": "success"}})

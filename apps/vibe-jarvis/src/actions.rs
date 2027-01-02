@@ -159,6 +159,12 @@ pub fn is_action(name: &str) -> bool {
         || crate::dispatch::is_dispatch_action(name)
 }
 
+/// Whether calling `name` with `args` may end in a read-back held for
+/// "do it" (a risky write tool; `confirm` runs a held one, it holds none).
+pub fn may_hold(pool: &HostPool, name: &str, args: &Value) -> bool {
+    is_action(name) && name != CONFIRM && classify(pool, name, &without_pins(args)).0 == Tier::Risky
+}
+
 /// A string argument, trimmed, not empty.
 pub fn arg<'a>(args: &'a Value, key: &str) -> Option<&'a str> {
     args.get(key)

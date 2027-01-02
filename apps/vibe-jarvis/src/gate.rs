@@ -115,8 +115,12 @@ pub struct Pending {
     pub tool: String,
     pub args: Value,
     pub readback: String,
-    /// [`Gate::heard`]'s count when it was read back.
+    /// [`Gate::heard`]'s count when it was held.
     heard_at: u64,
+    /// [`Gate::heard`]'s count when the turn that held it ended (its
+    /// read-back was out); `None`: that turn still runs. "Do it" counts
+    /// only after it: words added while the turn ran never confirm.
+    shown_at: Option<u64>,
     at: Instant,
     /// Its place in the order of holds.
     serial: u64,
@@ -167,6 +171,7 @@ impl Gate {
             args,
             readback: readback.to_string(),
             heard_at: s.heard,
+            shown_at: None,
             at: Instant::now(),
             serial: s.next_id,
         };
@@ -192,7 +197,7 @@ impl Gate {
                 "Confirmation {id} expired: nothing was done. Ask the user again if they still want it."
             ));
         }
-        if s.heard == p.heard_at {
+        if s.heard == p.heard_at || p.shown_at.is_none_or(|shown| s.heard == shown) {
             return Err(format!(
                 "Refused: the user hasn't answered the read-back yet. Read it back (\"{}\") and \
                  wait for them to say \"do it\". Nothing was done.",
@@ -217,6 +222,16 @@ impl Gate {
         // Older read-backs are dropped: they were never confirmed.
         s.pending.retain(|_, q| q.serial > p.serial);
         Ok(p)
+    }
+
+    /// A brain turn ended: what it held has been read back, and only the
+    /// user's words from now on can confirm it.
+    pub fn turn_over(&self) {
+        let mut s = self.lock();
+        let heard = s.heard;
+        for p in s.pending.values_mut() {
+            p.shown_at.get_or_insert(heard);
+        }
     }
 
     /// When the newest read-back still waiting was made (the app weighs
@@ -310,6 +325,8 @@ mod tests {
         // Claude confirming in the same turn: refused.
         let e = g.confirm(&id).unwrap_err();
         assert!(e.contains("hasn't answered"), "{e}");
+        // The turn ends: the read-back is out.
+        g.turn_over();
         // "yeah" isn't enough.
         g.heard("yeah");
         let e = g.confirm(&id).unwrap_err();
@@ -328,6 +345,7 @@ mod tests {
         // Two read-backs: "do it" is about the newer one only.
         let old = g.hold("merge", json!({}), "Merge A");
         let new = g.hold("discard_branch", json!({}), "Discard B");
+        g.turn_over();
         g.heard("do it");
         assert!(g.confirm(&old).unwrap_err().contains("was read back after"));
         assert_eq!(g.confirm(&new).unwrap().tool, "discard_branch");
@@ -340,6 +358,7 @@ mod tests {
         let g = Gate::default();
         g.heard("end it");
         let id = g.hold("end_session", json!({}), "End \"Dale\"");
+        g.turn_over();
         // "do it" answered a newer Fable offer: spent.
         g.heard("do it");
         g.spend();
@@ -347,5 +366,24 @@ mod tests {
         assert!(e.contains("not \"do it\""), "{e}");
         assert_eq!(g.pending().len(), 1);
         assert!(g.latest_hold().is_some());
+    }
+
+    #[test]
+    fn do_it_while_the_turn_that_held_it_still_runs_confirms_nothing() {
+        let g = Gate::default();
+        g.heard("merge the Dale one");
+        let id = g.hold("merge", json!({}), "Merge \"Dale\"");
+        // Words added while that turn still runs: the read-back isn't out.
+        g.heard("do it");
+        let e = g.confirm(&id).unwrap_err();
+        assert!(e.contains("hasn't answered"), "{e}");
+        // The turn ends with those words the last heard: still not an
+        // answer to the read-back.
+        g.turn_over();
+        let e = g.confirm(&id).unwrap_err();
+        assert!(e.contains("hasn't answered"), "{e}");
+        // "Do it" after it: yes.
+        g.heard("do it");
+        assert_eq!(g.confirm(&id).unwrap().tool, "merge");
     }
 }

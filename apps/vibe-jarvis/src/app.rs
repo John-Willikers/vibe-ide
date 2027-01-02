@@ -46,7 +46,17 @@ pub struct Config {
     pub ears: Option<crate::ears::EarsSetup>,
     /// How he paces speaking up on his own ([`crate::announce`]).
     pub announce: crate::announce::AnnounceConfig,
+    /// Say a quick ack ("On it.") the moment a line is taken
+    /// ([`crate::ack`]).
+    pub acks: bool,
+    /// A tool call running longer than this carries on in the background
+    /// and reports back later ([`crate::background`]).
+    pub background_after: std::time::Duration,
 }
+
+/// How long a tool call may hold the brain's turn before it goes on in
+/// the background.
+pub const BACKGROUND_AFTER: std::time::Duration = std::time::Duration::from_secs(8);
 
 /// Env var: the `claude` to run as the brain (tests, unusual installs).
 pub const CLAUDE_ENV: &str = "VIBE_JARVIS_CLAUDE";
@@ -92,6 +102,8 @@ impl Config {
             voice: Some(VoiceSetup::real(crate::settings::default_path())),
             ears: Some(crate::ears::EarsSetup::real(crate::settings::default_path())),
             announce: crate::announce::AnnounceConfig::default(),
+            acks: true,
+            background_after: BACKGROUND_AFTER,
         }
     }
 }
@@ -118,6 +130,11 @@ pub struct Jarvis {
     pub announcer: Arc<crate::announce::Announcer>,
     /// Is the user there (the hosts' notifications hubs)?
     pub presence: crate::presence::Presence,
+    /// Tool calls carrying on in the background.
+    pub background: Arc<crate::background::Background>,
+    /// The user's turn being said as it's written (words added to it
+    /// re-arm it).
+    stream: std::sync::Mutex<Vec<Arc<crate::reply::Streamed>>>,
     /// "Check for Claude again".
     recheck: tokio::sync::Notify,
 }
@@ -163,7 +180,9 @@ impl Jarvis {
             hub.set_speak_up(Arc::new(move |item| a.push(item)));
         }
         let plans = Arc::new(crate::plan::PlanDesk::default());
+        let background = Arc::new(crate::background::Background::default());
         let context: crate::brain::ContextFn = {
+            let background = Arc::clone(&background);
             let pool = Arc::clone(&pool);
             let hub = Arc::clone(&hub);
             let announcer = Arc::clone(&announcer);
@@ -179,7 +198,9 @@ impl Jarvis {
                 // What he just brought up: "yeah, allow it" answers it.
                 let text = crate::context::with_section(text, &announcer.context_section());
                 // The Plan thread follow-ups go to.
-                crate::context::with_section(text, &plans.context_section())
+                let text = crate::context::with_section(text, &plans.context_section());
+                // What he left running in the background.
+                crate::context::with_section(text, &background.context_section())
             })
         };
         let brain = Brain::new(cfg.brain.clone(), Arc::clone(&hub), Arc::clone(&context));
@@ -213,9 +234,25 @@ impl Jarvis {
             ears: cfg_ears,
             announcer,
             presence: crate::presence::Presence::new(),
+            background,
+            stream: std::sync::Mutex::new(Vec::new()),
             recheck: tokio::sync::Notify::new(),
         });
+        {
+            // A user's turn over (with the brain still held): what it held
+            // is read back, only the user's words from then on confirm it.
+            let weak = Arc::downgrade(&jarvis);
+            jarvis.brain.set_turn_over(Arc::new(move || {
+                if let Some(j) = weak.upgrade() {
+                    j.gate.turn_over();
+                }
+            }));
+        }
         jarvis.publish_voice();
+        if jarvis.cfg.acks {
+            // Their audio made now: an ack plays with no wait.
+            jarvis.hub.prepare_acks();
+        }
         let writer = {
             let brain = Arc::clone(&jarvis.brain);
             crate::gist_writer::GistWriter::new(
@@ -375,6 +412,9 @@ impl Jarvis {
                 set_voice_state(&self.hub, VoiceState::Ready, "");
                 self.hub
                     .notice("My voice is in, boss. I'll talk from now on.");
+                if self.cfg.acks {
+                    self.hub.prepare_acks();
+                }
             }
             Err(e) => {
                 self.hub
@@ -436,6 +476,10 @@ impl Jarvis {
             v.stop();
         }
         v.set_settings(settings.clone());
+        if self.cfg.acks {
+            // Another voice or speed: the acks' audio made again.
+            self.hub.prepare_acks();
+        }
         if let Some(path) = self
             .cfg
             .voice
@@ -459,8 +503,10 @@ impl Jarvis {
     /// A typed question: into the conversation, to the brain, and the
     /// answer back (a toast and the panel).
     pub async fn ask(&self, text: &str) -> (String, bool) {
+        let at = std::time::Instant::now();
         self.hub.user_said(text);
-        self.answer(text).await
+        let t = self.answer_turn(text, at).await;
+        (t.text, t.is_error)
     }
 
     /// A spoken question (the ears heard it): like [`ask`](Self::ask).
@@ -472,17 +518,27 @@ impl Jarvis {
     /// A spoken question in a conversation: the answer, and whether the
     /// brain said the conversation is done ([`crate::ears::conversation::END`]).
     pub async fn converse(&self, text: &str) -> Turn {
+        self.converse_at(text, std::time::Instant::now()).await
+    }
+
+    /// [`converse`](Self::converse) with the moment the user stopped
+    /// talking ("end of speech → first sound" is timed from it).
+    pub async fn converse_at(&self, text: &str, heard: std::time::Instant) -> Turn {
         self.hub.user_spoke(text);
-        self.answer_turn(text).await
+        self.answer_turn(text, heard).await
     }
 
-    /// The user's `text` (already in the conversation): the answer.
-    async fn answer(&self, text: &str) -> (String, bool) {
-        let t = self.answer_turn(text).await;
-        (t.text, t.is_error)
+    /// Say the ack for `text` (when it gets one, [`crate::ack`]).
+    fn ack(&self, kind: Option<crate::ack::Kind>) {
+        if !self.cfg.acks || !self.hub.streams() || self.user_talking() {
+            return;
+        }
+        if let Some(phrase) = kind.and_then(|k| self.hub.pick_ack(k)) {
+            self.hub.say_ack(phrase);
+        }
     }
 
-    async fn answer_turn(&self, text: &str) -> Turn {
+    async fn answer_turn(&self, text: &str, heard: std::time::Instant) -> Turn {
         // Before anything: the gate hears every line, typed or spoken (a
         // "do it" confirms the read-back the brain then confirms).
         self.gate.heard(text);
@@ -517,11 +573,37 @@ impl Jarvis {
             self.hub.jarvis_said(&reply);
             return Turn::said(&reply);
         }
+        // A turn of the user's is running: these words go into it, no
+        // waiting (the gate heard them above, so a "do it" among them is
+        // weighed like any words of theirs: after the read-back only).
+        if self.brain.inject(text) {
+            return self.added(text, heard);
+        }
         self.jobs.take_turn_lines();
+        // Before the brain is asked: the ack, at once.
+        self.hub.time_line(heard, true);
+        self.ack(crate::ack::kind_of(text));
         let style = crate::style::Style::detect(text);
         self.hub
             .debug(DebugKind::Brain, &format!("style: {}", style.label()), "");
-        let answer = self.brain.ask_user(text, style).await;
+        // The spoken part said as it's written (a voice; toasts get the
+        // whole answer at the end).
+        let streamed = self.hub.streams().then(|| {
+            crate::reply::Streamed::new(
+                Arc::clone(&self.hub),
+                self.ears.as_ref().map(|e| Arc::clone(&e.control)),
+            )
+        });
+        if let Some(s) = &streamed {
+            self.lock_stream().push(Arc::clone(s));
+        }
+        let answer = match &streamed {
+            Some(s) => self.brain.ask_user_streaming(text, style, s.sink()).await,
+            None => self.brain.ask_user(text, style).await,
+        };
+        if let Some(s) = &streamed {
+            self.lock_stream().retain(|x| !Arc::ptr_eq(x, s));
+        }
         // What an escalation made during the turn has to say, whatever
         // the brain's own words (spoken too: "Let me chew on that").
         let lines = self.jobs.take_turn_lines();
@@ -549,12 +631,39 @@ impl Jarvis {
                     return Turn::said(&text);
                 }
                 let full = crate::jobs::with_lines(&reply.text, &lines);
-                let spoken = crate::jobs::with_lines(&reply.spoken, &lines);
-                self.hub.jarvis_answered(&full, &spoken);
+                match streamed.filter(|s| s.any() || s.quiet()) {
+                    // Said as it came: what's left is what an escalation
+                    // has to say (unless the conversation closed meanwhile).
+                    Some(s) => {
+                        // An answer with no spoken part to stream (to
+                        // words added mid-turn): its lead, said now.
+                        for part in reply.unsaid.iter().filter(|p| !p.trim().is_empty()) {
+                            if !s.quiet() {
+                                self.hub.say_part(part);
+                            }
+                        }
+                        let said = [s.said(), reply.unsaid.join(" ")]
+                            .into_iter()
+                            .filter(|t| !t.trim().is_empty())
+                            .collect::<Vec<_>>()
+                            .join(" ");
+                        let spoken = crate::jobs::with_lines(&said, &lines);
+                        let rest = spoken[..spoken.len() - said.len()].trim();
+                        if !rest.is_empty() && !s.quiet() {
+                            self.hub.say_part(rest);
+                        }
+                        self.hub.jarvis_answered_quietly(&full, &spoken);
+                    }
+                    None => {
+                        let spoken = crate::jobs::with_lines(&reply.spoken, &lines);
+                        self.hub.jarvis_answered(&full, &spoken);
+                    }
+                }
                 Turn {
                     text: full,
                     is_error: false,
                     end: reply.end,
+                    injected: false,
                 }
             }
             Err(msg) => {
@@ -564,9 +673,65 @@ impl Jarvis {
                     text: msg,
                     is_error: true,
                     end: false,
+                    injected: false,
                 }
             }
         }
+    }
+
+    /// A spoken line while a turn of the user's runs: into that turn
+    /// (the panel and the gate get it only then), its ack, and the turn
+    /// back. `None`: it didn't go in (no such turn, it's ending, or the
+    /// words may answer something the app weighs itself: a yes to an
+    /// offer, an override phrase); ask it as usual then.
+    pub fn try_add(&self, text: &str, heard: std::time::Instant) -> Option<Turn> {
+        if self.jobs.pending().is_some() || crate::escalate::override_of(text).is_some() {
+            return None;
+        }
+        let taken = self.brain.inject_with(text, || {
+            self.hub.user_spoke(text);
+            self.gate.heard(text);
+        });
+        taken.then(|| self.added(text, heard))
+    }
+
+    /// The words went into the running turn: the ack ("Got it, adding
+    /// that."), and what's written from now on is said even if he was
+    /// stopped to hear them.
+    fn added(&self, text: &str, heard: std::time::Instant) -> Turn {
+        self.hub.debug(
+            DebugKind::Brain,
+            "added to the running turn",
+            crate::hub::clip(text, 200).as_str(),
+        );
+        for s in self.lock_stream().iter() {
+            s.rearm();
+        }
+        self.hub.time_line(heard, false);
+        let phrase = (self.cfg.acks && self.hub.streams() && !self.user_talking())
+            .then(|| self.hub.pick_ack(crate::ack::Kind::Adding))
+            .flatten();
+        if let Some(p) = phrase {
+            self.hub.say_ack(p);
+        }
+        Turn {
+            text: phrase.unwrap_or(ADDED).to_string(),
+            injected: true,
+            ..Turn::default()
+        }
+    }
+
+    /// Someone is talking right now (the ears heard voice this instant):
+    /// an ack would talk over them.
+    fn user_talking(&self) -> bool {
+        self.ears.as_ref().is_some_and(|e| {
+            e.control
+                .voice_active(std::time::Duration::from_millis(250))
+        })
+    }
+
+    fn lock_stream(&self) -> std::sync::MutexGuard<'_, Vec<Arc<crate::reply::Streamed>>> {
+        self.stream.lock().unwrap_or_else(|e| e.into_inner())
     }
 
     /// An override phrase: escalate its request (or, with just the
@@ -612,6 +777,125 @@ impl Jarvis {
         } else {
             lines.join(" ")
         }
+    }
+
+    /// A tool call from `vibe-jarvis mcp` (Claude's): [`tool`](Self::tool),
+    /// but one running longer than [`Config::background_after`] goes on in
+    /// the background: Claude is told [`crate::background::still_working`]
+    /// and the result comes back to the brain later, and from him to the
+    /// user ([`report_back`](Self::report_back)).
+    pub async fn tool_call(
+        self: &Arc<Self>,
+        name: &str,
+        args: &serde_json::Value,
+    ) -> (String, bool) {
+        let me = Arc::clone(self);
+        let (n, a) = (name.to_string(), args.clone());
+        let mut call = tokio::spawn(async move { me.tool(&n, &a).await });
+        // A call on the way to a read-back (a risky action, held for "do
+        // it") never goes on in the background: its read-back must reach
+        // the user in this turn, the one the gate counts it shown after.
+        if crate::actions::may_hold(&self.pool, name, args) {
+            return call
+                .await
+                .unwrap_or_else(|e| (format!("the call fell over: {e}"), true));
+        }
+        let done = match tokio::time::timeout(self.cfg.background_after, &mut call).await {
+            Ok(done) => done,
+            Err(_) => {
+                let id = self.background.start(name);
+                self.hub.debug(
+                    DebugKind::Brain,
+                    &format!("{name} goes on in the background ({id})"),
+                    &format!("over {} s", self.cfg.background_after.as_secs_f32()),
+                );
+                let me = Arc::clone(self);
+                let (tool, args, bg) = (name.to_string(), args.clone(), id.clone());
+                tokio::spawn(async move {
+                    let done = call
+                        .await
+                        .unwrap_or_else(|e| (format!("the call fell over: {e}"), true));
+                    me.background_done(&bg, &tool, &args, done).await;
+                });
+                return (crate::background::still_working(&id, name), false);
+            }
+        };
+        done.unwrap_or_else(|e| (format!("the call fell over: {e}"), true))
+    }
+
+    /// Call `id` that went on in the background ended: its result to the
+    /// brain (not the user's turn), and what he makes of it to the user.
+    async fn background_done(
+        &self,
+        id: &str,
+        tool: &str,
+        args: &serde_json::Value,
+        (text, is_error): (String, bool),
+    ) {
+        self.hub.debug(
+            DebugKind::Brain,
+            &format!(
+                "background {tool} ({id}) done{}",
+                if is_error { " (error)" } else { "" }
+            ),
+            &text,
+        );
+        let prompt = crate::background::result_prompt(id, tool, &args.to_string(), &text, is_error);
+        self.background.done(id);
+        let reply = self
+            .brain
+            .ask_styled(&prompt, crate::style::Style::Brief)
+            .await;
+        match reply {
+            Ok(r) if !r.text.trim().is_empty() => self.report_back(tool, &r.text, &r.spoken),
+            Ok(_) | Err(_) => {
+                let text = format!(
+                    "That's back, boss: {}",
+                    crate::ui::lead(&crate::hub::clip(&text, 400))
+                );
+                self.report_back(tool, &text, crate::ui::lead(&text));
+            }
+        }
+    }
+
+    /// He has something back for the user (background work done): said
+    /// now when they're in the conversation and quiet, else when it's a
+    /// good time (the announcer: not over their talk, held on "not right
+    /// now", pushed to the phone when away).
+    pub fn report_back(&self, tool: &str, full: &str, spoken: &str) {
+        let now = self.ears.as_ref().is_some_and(|e| {
+            e.control.in_conversation()
+                && !e
+                    .control
+                    .voice_active(std::time::Duration::from_millis(1500))
+        }) && !self.hub.is_speaking();
+        self.hub.debug(
+            DebugKind::Brain,
+            &format!(
+                "reporting back on {tool}: {}",
+                if now {
+                    "now (in the conversation, quiet)"
+                } else {
+                    "when it's a good time"
+                }
+            ),
+            spoken,
+        );
+        if now {
+            self.hub.jarvis_answered(full, spoken);
+            self.follow_up();
+            return;
+        }
+        let mut item = crate::announce::Item::new(
+            crate::announce::Kind::TaskDone,
+            "",
+            tool,
+            &crate::background::what(tool),
+            vibe_client::jarvis::now_ms(),
+        );
+        item.said = spoken.to_string();
+        item.full = full.to_string();
+        self.hub.speak_up(item);
     }
 
     /// A tool call from `vibe-jarvis mcp` (Claude's): run it, with the
@@ -766,6 +1050,7 @@ fn publish_voice(hub: &Hub, v: &VoiceSpeaker) {
 fn voice_report(hub: &Hub, r: VoiceReport) {
     match r {
         VoiceReport::Debug(text, detail) => hub.debug(DebugKind::Voice, &text, &detail),
+        VoiceReport::Sound { ack, tag } => hub.sounded(ack, tag),
         VoiceReport::Broken(why) => {
             hub.debug(
                 DebugKind::Voice,
@@ -819,7 +1104,13 @@ pub struct Turn {
     pub is_error: bool,
     /// The brain said the conversation is done.
     pub end: bool,
+    /// The words went into the turn already running (its answer covers
+    /// them; `text` is just the ack).
+    pub injected: bool,
 }
+
+/// What a line added to the running turn gets back when no ack is said.
+pub const ADDED: &str = "Added that to what I'm on.";
 
 impl Turn {
     fn said(text: &str) -> Self {

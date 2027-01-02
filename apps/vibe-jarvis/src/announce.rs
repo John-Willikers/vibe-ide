@@ -25,6 +25,9 @@ pub enum Kind {
     JobFailed,
     /// A background sub-agent finished.
     AgentDone,
+    /// Tool work he carried on in the background is done (the planner's
+    /// answer, work started on issues): what came of it.
+    TaskDone,
 }
 
 impl Kind {
@@ -36,6 +39,8 @@ impl Kind {
             Kind::CiFailed => 2,
             Kind::JobFailed => 3,
             Kind::AgentDone => 4,
+            // What the user asked for: before the rest of the news.
+            Kind::TaskDone => 1,
         }
     }
 
@@ -46,6 +51,7 @@ impl Kind {
             Kind::CiFailed => "CI red",
             Kind::JobFailed => "job failed",
             Kind::AgentDone => "sub-agent back",
+            Kind::TaskDone => "background work done",
         }
     }
 }
@@ -80,6 +86,9 @@ pub struct Item {
     /// The failed job it is about (its retry question is asked again
     /// when it's said).
     pub job: Option<String>,
+    /// The whole text for the panel, when it's more than what is said (a
+    /// background task's result); empty: what is said.
+    pub full: String,
 }
 
 impl Item {
@@ -98,6 +107,7 @@ impl Item {
             repeats: 0,
             again: false,
             job: None,
+            full: String::new(),
         }
     }
 
@@ -292,6 +302,7 @@ pub fn brief(item: &Item) -> String {
             item.repeats + 1
         ),
         Kind::AgentDone => format!("A background agent is back: {name}."),
+        Kind::TaskDone => format!("That's done, boss: {name}."),
     }
 }
 
@@ -642,6 +653,7 @@ pub fn short(item: &Item) -> String {
         Kind::CiFailed => format!("CI's red on {name}"),
         Kind::JobFailed => format!("the job on \"{name}\" fell over"),
         Kind::AgentDone => format!("a background agent is back ({name})"),
+        Kind::TaskDone => format!("{name} is done"),
     }
 }
 
@@ -953,7 +965,13 @@ impl crate::app::Jarvis {
         if let Some(job) = &item.job {
             self.jobs.ask_again(job);
         }
-        self.hub.notice(&brief(item));
+        if item.full.trim().is_empty() {
+            self.hub.notice(&brief(item));
+        } else {
+            // His answer, come back later: a Jarvis line ("yeah" to a
+            // question in it answers it).
+            self.hub.jarvis_answered(&item.full, &brief(item));
+        }
         self.follow_up();
     }
 

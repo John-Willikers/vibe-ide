@@ -684,12 +684,16 @@ async fn the_tv_talking_doesnt_keep_it_open() {
 }
 
 #[tokio::test]
-async fn a_line_in_flight_when_dismissed_isnt_answered() {
+async fn a_line_while_he_works_goes_into_the_turn_and_a_dismiss_still_closes() {
+    // Since #205 F18 a line said while a turn of the user's runs isn't
+    // held back: it goes into that turn (answered with it). A dismiss
+    // meanwhile closes the conversation, and the answer doesn't open it
+    // again.
     let (r, e) = fake_rig(false).await;
     e.will_hear("A jarvis what's running", 0.8);
     r.mic.play(&wake(USER_HZ));
     r.wait_said(Who::Jarvis, "You asked: What's running").await;
-    // A slow brain turn (4 s) holds the next line back...
+    // A slow brain turn (4 s); the next line goes into it...
     say(&r, &e, "Slow count the sessions").await;
     say(&r, &e, "And the tests").await;
     r.wait_log("heard: \"And the tests\"").await;
@@ -698,14 +702,18 @@ async fn a_line_in_flight_when_dismissed_isnt_answered() {
     r.wait_log("conversation closed: dismissed").await;
     r.wait_said(Who::Jarvis, "You asked: Slow count the sessions")
         .await;
-    r.wait_log("ignored: the conversation closed | And the tests")
-        .await;
-    tokio::time::sleep(Duration::from_millis(300)).await;
-    assert!(
-        !r.conv().iter().any(|(_, t)| t.contains("And the tests")),
-        "{:#?}",
-        r.conv()
+    let answer = r
+        .conv()
+        .into_iter()
+        .rev()
+        .find(|(w, _)| *w == Who::Jarvis)
+        .unwrap()
+        .1;
+    assert_eq!(
+        answer,
+        "You asked: Slow count the sessions\n\nYou asked: And the tests"
     );
+    tokio::time::sleep(Duration::from_millis(300)).await;
     assert!(!in_conv(&r));
 }
 
@@ -775,6 +783,8 @@ async fn a_do_it_read_back_keeps_it_open_and_a_dismiss_drops_it() {
         .jarvis
         .gate
         .hold("merge", serde_json::json!({}), "Merge the parser branch");
+    // The turn that read it back is over.
+    r.jarvis.gate.turn_over();
     // A line for someone else is the user's words, but no "do it".
     say(&r, &e, "Hold on babe").await;
     r.wait_log("ignored: talking to someone else").await;
@@ -816,4 +826,172 @@ async fn long_talk_in_another_voice_is_checked_a_few_times_then_left_alone() {
     let ran = checks() - before;
     assert!(ran <= 3, "the voice check ran {ran} times");
     assert!(heard_lines(&r).is_empty(), "{:#?}", r.ears_log());
+}
+
+/// Background work done (#205 F18): said at once while the user is in
+/// the conversation and quiet, and the conversation stays open; once
+/// it's closed, it waits for a good time (the announcer).
+#[tokio::test]
+async fn background_results_are_said_at_once_in_a_quiet_conversation() {
+    let (r, e) = fake_rig(false).await;
+    e.will_hear("A jarvis what's running", 0.8);
+    r.mic.play(&wake(USER_HZ));
+    r.wait_said(Who::Jarvis, "You asked: What's running").await;
+    r.wait_log("conversation opened").await;
+    r.wait_idle().await;
+    // Quiet for a moment.
+    tokio::time::sleep(Duration::from_millis(1700)).await;
+    r.jarvis.report_back(
+        "plan_say",
+        "The planner says: three states.",
+        "The planner's back: three states.",
+    );
+    r.wait_said(Who::Jarvis, "The planner says: three states.")
+        .await;
+    let brain_log = |needle: &str| {
+        r.jarvis
+            .hub
+            .panel()
+            .debug
+            .iter()
+            .any(|d| d.text.contains(needle))
+    };
+    assert!(brain_log(
+        "reporting back on plan_say: now (in the conversation, quiet)"
+    ));
+    assert!(in_conv(&r));
+
+    // Closed: it goes to the announcer, said when it's a good time.
+    say(&r, &e, "thanks jarvis").await;
+    r.wait_log("conversation closed").await;
+    r.jarvis.report_back(
+        "start_issue_work",
+        "Started two sessions.",
+        "Two are going.",
+    );
+    r.wait_said(Who::Jarvis, "Started two sessions.").await;
+    assert!(brain_log(
+        "reporting back on start_issue_work: when it's a good time"
+    ));
+}
+
+/// More words while he's on it (#205 F18): a line said while a turn of
+/// the user's runs doesn't wait for it; it goes into the running claude
+/// and is answered in that same turn.
+#[tokio::test]
+async fn words_said_while_he_works_go_into_the_running_turn() {
+    let (r, e) = fake_rig(false).await;
+    e.will_hear("A jarvis work 4 the server", 0.8);
+    r.mic.play(&wake(USER_HZ));
+    r.wait_log("conversation opened").await;
+    r.wait("the turn running", || r.jarvis.brain.in_user_turn())
+        .await;
+    say(&r, &e, "And the PC too").await;
+    r.wait_said(
+        Who::Jarvis,
+        "Done with the server. You added: And the PC too.",
+    )
+    .await;
+    let log: Vec<String> = r
+        .jarvis
+        .hub
+        .panel()
+        .debug
+        .into_iter()
+        .map(|d| d.text)
+        .collect();
+    assert!(
+        log.iter().any(|l| l == "added to the running turn"),
+        "{log:#?}"
+    );
+    // One answer for both lines.
+    let answers = r
+        .conv()
+        .into_iter()
+        .filter(|(w, _)| *w == Who::Jarvis)
+        .count();
+    assert_eq!(answers, 1, "{:#?}", r.conv());
+    assert!(in_conv(&r));
+}
+
+/// Cutting in while he works (#205 F18 with the ears' barge-in): talking
+/// over him stops him; the line then goes into the turn still running,
+/// and the answer to all of it is said (not the rest of what he was
+/// saying when cut off).
+#[tokio::test]
+async fn a_line_that_barged_in_goes_into_the_running_turn_and_its_answer_is_said() {
+    let (r, e) = fake_rig(true).await;
+    e.will_hear("A jarvis work 4 the server", 0.8);
+    r.mic.play(&wake(USER_HZ));
+    r.wait_log("conversation opened").await;
+    // He says what he's doing (and, with this voice, keeps talking).
+    r.wait("him talking", || r.jarvis.hub.is_speaking()).await;
+    assert!(r.jarvis.brain.in_user_turn());
+    r.wait_idle().await;
+    e.will_hear("And the PC too", 0.8);
+    r.mic.play(&talk(USER_HZ));
+    r.wait("him stopped", || !r.jarvis.hub.is_speaking()).await;
+    r.wait_said(
+        Who::Jarvis,
+        "Done with the server. You added: And the PC too.",
+    )
+    .await;
+    let line = r
+        .jarvis
+        .hub
+        .panel()
+        .conversation
+        .into_iter()
+        .rev()
+        .find(|c| c.who == Who::Jarvis)
+        .unwrap();
+    // Said: what he started with, then the answer to both lines.
+    assert_eq!(
+        line.spoken,
+        "On it, checking now. Done with the server. You added: And the PC too."
+    );
+    let log: Vec<String> = r
+        .jarvis
+        .hub
+        .panel()
+        .debug
+        .into_iter()
+        .map(|d| format!("{} | {}", d.text, d.detail))
+        .collect();
+    assert!(
+        log.iter()
+            .any(|l| l.starts_with("added to the running turn")),
+        "{log:#?}"
+    );
+    assert!(in_conv(&r));
+}
+
+/// A line while a turn of the user's runs that can't go into it (the
+/// turn is just ending): it waits for its turn like before, and is
+/// dropped when the conversation is closed meanwhile.
+#[tokio::test]
+async fn a_line_that_cant_go_into_the_turn_waits_and_is_dropped_after_a_dismiss() {
+    let (r, e) = fake_rig(false).await;
+    e.will_hear("A jarvis what's running", 0.8);
+    r.mic.play(&wake(USER_HZ));
+    r.wait_said(Who::Jarvis, "You asked: What's running").await;
+    r.jarvis.brain.refuse_injection(true);
+    // A slow brain turn (4 s) holds the next line back...
+    say(&r, &e, "Slow count the sessions").await;
+    say(&r, &e, "And the tests").await;
+    r.wait_log("heard: \"And the tests\"").await;
+    // ...and meanwhile the user dismisses him.
+    say(&r, &e, "Fuck off").await;
+    r.wait_log("conversation closed: dismissed").await;
+    r.wait_said(Who::Jarvis, "You asked: Slow count the sessions")
+        .await;
+    r.wait_log("ignored: the conversation closed | And the tests")
+        .await;
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert!(
+        !r.conv().iter().any(|(_, t)| t.contains("And the tests")),
+        "{:#?}",
+        r.conv()
+    );
+    assert!(!in_conv(&r));
 }

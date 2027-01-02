@@ -24,6 +24,13 @@ pub trait Playback: Send {
     fn drain(&mut self, stop: &AtomicBool) -> Result<(), String>;
     /// Drop what is queued (stopped).
     fn clear(&mut self);
+    /// Like [`drain`](Self::drain), but back at once (what is queued
+    /// still playing) as soon as `more()` says there's more to say: it's
+    /// made and queued behind, without a gap. The default just drains.
+    fn drain_or(&mut self, stop: &AtomicBool, more: &dyn Fn() -> bool) -> Result<(), String> {
+        let _ = more;
+        self.drain(stop)
+    }
 }
 
 /// How long to wait for the audio thread to open the device.
@@ -212,6 +219,10 @@ impl Playback for CpalPlayback {
     }
 
     fn drain(&mut self, stop: &AtomicBool) -> Result<(), String> {
+        self.drain_or(stop, &|| false)
+    }
+
+    fn drain_or(&mut self, stop: &AtomicBool, more: &dyn Fn() -> bool) -> Result<(), String> {
         loop {
             if let Some(e) = self.error() {
                 self.clear();
@@ -219,6 +230,9 @@ impl Playback for CpalPlayback {
             }
             if stop.load(Ordering::SeqCst) {
                 self.clear();
+                return Ok(());
+            }
+            if more() {
                 return Ok(());
             }
             let left = self
