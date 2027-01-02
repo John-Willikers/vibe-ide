@@ -217,6 +217,39 @@ pub fn option_label(
         .unwrap_or_else(|| fallback.to_string())
 }
 
+/// The Voice menu for an engine's `voices` (its default first) with
+/// `picked` chosen: the entries `(id, label)` (the default once, as
+/// "… (default)" with an empty id, then every other voice), the entry to
+/// check, and the button's label.
+pub fn voice_menu(
+    voices: &[vibe_client::jarvis::VoiceOption],
+    picked: &str,
+) -> (Vec<(String, String)>, String, String) {
+    let default = voices
+        .first()
+        .map(|o| format!("{} (default)", o.label))
+        .unwrap_or_else(|| "Default".into());
+    let mut entries = vec![(String::new(), default.clone())];
+    entries.extend(
+        voices
+            .iter()
+            .skip(1)
+            .map(|o| (o.id.clone(), o.label.clone())),
+    );
+    // The default picked by name is the default.
+    let current = if voices.first().is_some_and(|d| d.id == picked) {
+        String::new()
+    } else {
+        picked.to_string()
+    };
+    let label = if current.is_empty() {
+        default
+    } else {
+        option_label(voices, &current, &current)
+    };
+    (entries, current, label)
+}
+
 /// `settings` with the speed one step (0.1) up or down, kept in range.
 pub fn step_speed(settings: &VoiceSettings, up: bool) -> VoiceSettings {
     let (lo, hi) = VoiceSettings::SPEEDS;
@@ -543,6 +576,49 @@ mod tests {
             "British man (George)"
         );
         assert_eq!(option_label(&opts, "", "Default"), "Default");
+    }
+
+    #[test]
+    fn the_voice_menu_lists_every_voice_once() {
+        let v = |id: &str, label: &str| vibe_client::jarvis::VoiceOption {
+            id: id.into(),
+            label: label.into(),
+        };
+        let voices = vec![
+            v("am_michael", "Michael (American man), grade C+"),
+            v("af_heart", "Heart (American woman), grade A"),
+            v("bm_george", "George (British man), grade C"),
+        ];
+        let (entries, current, label) = voice_menu(&voices, "");
+        assert_eq!(
+            entries,
+            [
+                (
+                    String::new(),
+                    "Michael (American man), grade C+ (default)".to_string()
+                ),
+                (
+                    "af_heart".to_string(),
+                    "Heart (American woman), grade A".to_string()
+                ),
+                (
+                    "bm_george".to_string(),
+                    "George (British man), grade C".to_string()
+                ),
+            ]
+        );
+        assert_eq!(current, "");
+        assert_eq!(label, "Michael (American man), grade C+ (default)");
+        // The default picked by name checks the default entry.
+        let (_, current, label) = voice_menu(&voices, "am_michael");
+        assert_eq!(current, "");
+        assert!(label.ends_with("(default)"));
+        let (_, current, label) = voice_menu(&voices, "bm_george");
+        assert_eq!(current, "bm_george");
+        assert_eq!(label, "George (British man), grade C");
+        // A voice the engine doesn't have shows its id.
+        assert_eq!(voice_menu(&voices, "gone").2, "gone");
+        assert_eq!(voice_menu(&[], "").0, [(String::new(), "Default".into())]);
     }
 
     #[test]
