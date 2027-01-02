@@ -3,8 +3,9 @@
 Jarvis is a tray app that keeps a connection to every Vibe IDE host you
 use (the hosts on the GUI's Connect screen) and answers questions about
 what's going on there, and acts on it (#210): it starts, stops and
-answers sessions and opens the GUI on a project at once, and reads risky
-actions back until you say "do it". It answers out loud (#207) with the
+answers sessions and opens the GUI on a project at once, and does the
+risky ones (merge, end, discard) when your own words asked for them,
+asking first only when you didn't (#205 F28). It answers out loud (#207) with the
 full text in the GUI's Jarvis panel; when it can't talk, answers are
 toasts.
 
@@ -41,31 +42,120 @@ toasts.
   `merge` and `open_gui`, sending the client messages the GUI sends
   (`src/actions.rs`). The app enforces the tiers (`src/gate.rs`), not just
   the prompt: read-only and everyday actions (start, stop, answer a plain
-  prompt, open) run at once; risky ones (end, discard, merge, or a prompt /
-  answer that deletes files, force-pushes or resets) don't run: the tool
-  returns a read-back and a confirmation id, and `confirm(id)` runs it only
-  when your next words after the read-back are "do it" ("yeah", Claude
-  confirming on its own, or "do it" to a newer question are refused). A
-  Fable offer and a read-back each keep their own answer: it goes to the
+  prompt, open) run at once; risky ones (end, discard, merge, publish
+  drafts, several sessions at once, a Fable job, or a prompt / answer that
+  deletes files, force-pushes or resets) run at once only when **your own
+  words asked for that action on that target**, and are asked first
+  otherwise.
+  - Who asked (`src/authorize.rs`, #205 F28): only your words count: the
+    lines the gate heard this turn (typed, or said and past the voice and
+    "talking to me?" checks; words added mid-turn too; the line before
+    when his last answer asked something back, "merge it" → "which one?"
+    → "the Dale one"). Never a tool's result, a job's result, screen
+    text, an announcement, a session's transcript or the planner's answer:
+    none of those reach the gate. Words spent on something else (a hold
+    phrase, a Fable offer's answer, an override) authorize nothing. First a
+    deterministic rule table (`authorize::FAMILIES`, unit-tested). A line
+    counts only when it asks for something: not a question ("how's the Dale
+    work?", "should we / why'd you / do you think we should merge it", and
+    any typed line with a "?" unless it starts "can / could / would / will
+    you"). Any no, don't, not, never, nah, wait, hold, cancel, later, yet,
+    stop, can't, won't, without… anywhere in your words this turn and the
+    rule never says yes ("merge it. wait, no", "hold off on merging", "I
+    don't think we should merge yet"). That's on purpose and blunt: words
+    like these inside what you want done ("tell Dale I'm not coming",
+    "merge it, no rush") always get asked first too. The verb families: merge / land /
+    ship; end / close / finish (not "stop" or "kill": stopping is the
+    everyday stop_session, which keeps the worktree); discard / scrap /
+    throw away / delete … the branch; publish / create … the issues / file
+    them; start / spin up / work on (a batch); Fable. A risky prompt or
+    answer needs the same risk in your words and what the command acts on
+    too, every one of its targets said exactly ("let it delete the build
+    folder" allows `rm -rf build`, never `rm -rf buildings`, `rm -rf build
+    target`, `rm -rf ~` or `git clean -fdx /`). A command that chains or
+    redirects (`;`, `&&`, `||`, `|`, `>`), or touches `~`, a `/…` path,
+    `..`, a glob (`*`, `?`), a `$` variable, a backtick, or an argument with
+    no words in it (`.`), or an argument made only of command words
+    (`.git`, `head`, `origin`, `files`, `build/.git`), is never matched by
+    rule: it goes to the check (a leading `./` is fine: `rm -rf ./build` is
+    `build`). Only the command itself (`rm`, `git`,
+    `clean`, `Remove-Item`, `delete`…) is skipped. Windows' `del /s build`
+    and `rd /s build` always go to the check too (`/s` starts with `/`). The target:
+    named in your words this turn (the session's title, its gist card's
+    title and keywords, project, branch, id, issues; it must fit that
+    session better than any other), or the one thing just discussed: a
+    session your words named this turn, else the single session the brain's
+    tools read last turn (so "how's the Dale work?" then "merge it" merges
+    it; the brain's pick becomes "it" only from the next turn, after you've
+    heard about it), the session he just spoke up about, the current Plan
+    thread for "publish those drafts". A batch needs every issue named, or
+    "all" / "every" / "each" ("both" for two); "the tray issues" or "those"
+    go to the check. The rule is decisive the other way too: another verb
+    ("end the Dale one" isn't a discard; "discard it" covers ending it),
+    another or ambiguous target, more issues than named, a retry nobody
+    asked for (after a failure, the same action needs your words after it:
+    "try again"). Computer use: a step that may send is risky whatever
+    the brain's intent says (it reads the screen, where injected orders
+    come from): an Enter while text Jarvis typed is waiting, a `type_text`
+    that presses Enter or types a line break (Shift+Enter runs the line in
+    cmd, PowerShell or Terminal and submits many one-line forms; only in a
+    Discord, Slack, Teams, WhatsApp or Telegram desktop app, told by the
+    program of the last screenshot's window (`discord.exe`, `slack.exe`,
+    `ms-teams.exe` / `teams.exe`, `whatsapp.exe`, `telegram.exe`), never its
+    title, is it just a new line: a terminal in `discord-bot` or a browser
+    tab titled "Discord" isn't one, and neither is a window whose program
+    isn't known; `computer::SHIFT_ENTER_IS_NEWLINE`),
+    a click while typed text waits (the Send button),
+    or an intent that sends / posts / replies (`computer::classify_with`,
+    `computer::SENDS`). That's `Family::Send`: it runs by rule only when
+    you asked to message / send / reply / tell, every word of the text
+    going out is one you said, and you named who gets it as the
+    screenshot's window title has it ("message Dale saying see you at 8"
+    in "Dale - Discord"; the brain's intent never counts, and a
+    whole-screen shot names nobody). Text from the screen ("reply now") or
+    the brain never gets through by rule. The rule only sees what Jarvis
+    typed: text that was already in the box before he typed isn't part of
+    what it matches, so clear the box first (he's told to type only your
+    words). Any other risky step (buy, delete, close, Alt+F4…) is
+    `Family::Other`. What the rule can't settle (and every
+    `Family::Other`) goes to a
+    one-off Haiku check (`claude -p --model haiku`, no tools, 8 s) that
+    gets only your verbatim lines and the action's read-back, both with
+    `&`, `<`, `>` escaped (a session title, an issue title, a permission
+    prompt or screen text can't close the tags), and must answer exactly
+    AUTHORIZED (anything else, an error or a slow answer is NOT: it asks).
+    Fable is asked for by name only (no check): "bring out Fable" / "have
+    Fable look at it" starts the job, no "want it?"; with a question or a
+    no ("should we use Fable?", "don't use Fable on this") it's only
+    offered, and a Fable job Jarvis offers himself waits for your yes.
+  - Asked first: the tool returns a short question and a confirmation id;
+    `confirm(id)` runs it only when your next words after the question are
+    a clear yes ("yeah", "go ahead", "do it"; Claude confirming on its own
+    in the same turn, or a yes to a newer question, is refused). The brain
+    is told to just do what you asked and say what it did ("Merged the
+    Dale one."), and to ask only when it's going beyond that.
+  A Fable offer and a question each keep their own answer: it goes to the
   newer question, and words that answered an offer confirm nothing. Write
   tools only run while the brain answers your own words: never in the turn
-  where it reads a job's result, nor for another pipe client. A confirmed
-  answer goes to exactly the permission prompt that was read back (refused
-  if it's gone), and a plain yes never allows a prompt that turned risky
-  meanwhile. Only the gate pins an answer to a prompt: a `request_id` /
-  `as_message` in Claude's own call is dropped (`actions::PIN_KEYS`), so
-  an everyday answer always goes through the risky re-check. Spoken lines
-  (the ears) reach the gate like typed ones, so "do it" works out loud;
+  where it reads a job's result, nor for another pipe client (and jobs get
+  none). A confirmed answer goes to exactly the permission prompt that was
+  asked about (refused if it's gone), and a plain yes never allows a
+  prompt that turned risky meanwhile. Only the gate pins an answer to a
+  prompt: a `request_id` / `as_message` in Claude's own call is dropped
+  (`actions::PIN_KEYS`), so an everyday answer always goes through the
+  risky re-check. Spoken lines (the ears) reach the gate like typed ones;
   the user's lines the ears take themselves (a dismiss, a hold phrase, a
-  line for someone else, "Say again?") count as words that aren't "do
-  it", and a dismiss ("we're good", "that's all") or a conversation going
-  quiet drops every read-back waiting (Debug log: "dismissed: dropped N
-  read-back(s)…" / "the conversation went quiet: dropped N read-back(s)…").
-  Right after he speaks up about a prompt waiting, the brain's context
-  has a "You last spoke up" line naming the session (and the context
-  lists the permission prompts waiting), so "yeah, allow it" answers it
-  through `answer_prompt`, gate and all. Every action, its tier and its confirmation is in the
-  Debug log (kind "action").
+  line for someone else, "Say again?") are spent, and a dismiss ("we're
+  good", "that's all") or a conversation going quiet drops every question
+  waiting (Debug log: "dismissed: dropped N question(s) waiting for a
+  yes" / "the conversation went quiet: dropped N question(s)…"). Right
+  after he speaks up about a prompt waiting, the brain's context has a
+  "You last spoke up" line naming the session (and the context lists the
+  permission prompts waiting), so "yeah, allow it" answers it through
+  `answer_prompt`, gate and all (a prompt that deletes files needs "yeah,
+  let it delete them", else he asks). Every action and its tier is in the
+  Debug log (kind "action"), a risky one with "authorized by: '<your
+  words>' (rule: … / haiku / retry)" or "asked: <why> (cN)".
 - Project map (`src/projects.rs`): which host each project is on, from
   each host's project list (on connect, every minute, when a session names
   an unknown project, and once more when a name isn't found); it's in the
@@ -89,9 +179,9 @@ toasts.
   last answer, drafts and spikes (`GetPlan`), `list_plans` the threads
   and the idea inbox, `decide_spike` approves or rejects a proposed spike,
   `stop_planning` lets go of the current thread. `publish_drafts`
-  (`PublishDrafts`) makes GitHub issues: risky, read back with the draft
-  titles ("Create 2 GitHub issue(s) in vibe-ide from the plan …") and run
-  only on "do it". Only the write tools change the current thread (a
+  (`PublishDrafts`) makes GitHub issues: risky; "publish those drafts" runs
+  it at once, and when it's the brain's idea he asks first, with the draft
+  titles ("Create 2 GitHub issue(s) in vibe-ide from the plan …"). Only the write tools change the current thread (a
   job's `read_plan` doesn't).
 - Spinning up work (`src/dispatch.rs`): `list_issues` is the Issues
   tab's list (`ListIssues`: epics and their children, blockers, issues
@@ -105,9 +195,11 @@ toasts.
   sample counts as half), then the fewest sessions. The result says
   which and why ("the server has room (CPU 12%, …); the PC is busy (CPU
   92%, …)") for him to say in a few words. One issue starts at once; several
-  at once (or an epic's per-child sessions) is a batch: read back with the
-  host and the issues, and started only on "do it" (the host is pinned at
-  the read-back).
+  at once (or an epic's per-child sessions) is a batch: it starts at once when you
+  asked for all of them ("start sessions for all the open issues", "work
+  on 21 and 22"), and is asked first, with the host and the issues, when
+  it grew past what you named ("start issue 21" and the brain wants 21 and
+  22; the host is pinned at the question).
 - Window control on the PC (`src/desktop.rs`, #205 F25), Windows only
   (elsewhere both tools answer "Window control only works on Windows"):
   `list_windows` ("what's open?": title, app, minimized / maximized /
@@ -308,12 +400,14 @@ toasts.
   with the same read-only tools (`vibe-jarvis mcp --jobs`: no `escalate`);
   Jarvis says "Let me chew on that, boss." and, when it's done, the result
   goes back to the brain, which gives the gist. Fable (`claude-fable-5-1`)
-  is only offered ("That's a Fable-size job, boss. Want it?"): the app
-  starts it only when your very next words are a yes (anything else lets
-  the offer lapse). A failed job says why and asks "Want me to try
-  again?", and the retry needs that yes too. "Think hard on this" sends a
-  request (or the question before) straight to Opus; "bring out Fable"
-  offers Fable. The brain itself stays on Sonnet. Jobs run in
+  starts at once when you asked for it by name ("bring out Fable", "have
+  Fable dig into it": "Fable's on it, boss."); when it's Jarvis's own idea
+  it is only offered ("That's a Fable-size job, boss. Want it?") and the
+  app starts it only when your very next words are a yes (anything else
+  lets the offer lapse). A failed job says why and asks "Want me to try
+  again?", and the retry needs that yes (or "try again") too. "Think hard on
+  this" sends a request (or the question before) straight to Opus; "bring
+  out Fable" starts Fable. The brain itself stays on Sonnet. Jobs run in
   `…\jarvis\jobs` and show in the panel's Jobs tab (model, state,
   elapsed, the whole result on click).
 - Gist cards (#209): Jarvis keeps a short card per session and Plan
@@ -417,9 +511,9 @@ toasts.
     one sec."), before the first call. A tool call running longer than
     8 s (`Config::background_after`: the planner thinking, starting work
     on issues) stops holding the turn (`src/background.rs`), unless it
-    may end in a read-back (a risky write tool, `actions::may_hold`: its
-    read-back has to be said in this turn, the one the gate counts it
-    shown after; `confirm` may still go on in the background): Claude gets
+    may end in a confirm question (a risky write tool, `actions::may_hold`:
+    its question has to be asked in this turn, the one the gate counts it
+    asked after; one the user asked for runs in it too; `confirm` may still go on in the background): Claude gets
     "STILL WORKING" and tells you he's on it, the brain is free for your
     next line, and the brain's context lists what runs in the background.
     When the call ends its result goes back to the brain as a
@@ -443,10 +537,12 @@ toasts.
     words (they wait, as a turn of their own). A crash mid-turn asks the
     question again with the added words; a turn that fails closes to
     more words at once and its message says the added ones weren't
-    answered either. The gate counts a read-back as
-    out only once the turn that held it ended (`Gate::turn_over`, run
-    with the brain still held), so a "do it" added while that turn runs
-    confirms nothing: it takes a "do it" after the read-back.
+    answered either. The gate counts a confirm question
+    as asked only once the turn that held it ended (`Gate::turn_over`, run
+    with the brain still held), so a "yeah" / "do it" added while that turn
+    runs confirms nothing: it takes a yes after the question. (Words added
+    mid-turn do count as the user's words for what that turn does: "how's
+    the tray one?" … "and merge it" merges it.)
   - Timing: every line's "end of speech → first sound" (from the end of
     the speech, the speech to text's delay taken off; typed: when it was
     sent) goes to the Debug log ("end of speech → first sound: 240 ms
@@ -526,8 +622,8 @@ toasts.
   Jarvis" / "thanks Jarvis"): a soft chime, nothing said; when the brain
   ends its reply with `<end/>` (the system prompt: when the request is
   handled and nothing's pending; the app ignores it while his spoken
-  answer ends in a question, a read-back waits for "do it" or a Fable /
-  retry yes is pending, logging "the brain would end the conversation,
+  answer ends in a question, a risky action waits for its confirm question's
+  yes or a Fable / retry yes is pending, logging "the brain would end the conversation,
   but …"); after
   `conversation_idle_secs` (20 by default, in `jarvis.json`'s `ears`)
   without a word from the user once he's done talking (only the user's
@@ -644,6 +740,7 @@ toasts.
 | Log | `%LOCALAPPDATA%\Vibe IDE\logs\vibe-jarvis.log` (the MCP server: `vibe-jarvis-mcp.log`) |
 | Brain's folder (system prompt, MCP config) | `%LOCALAPPDATA%\Vibe IDE\jarvis` |
 | Gist cards | `%LOCALAPPDATA%\Vibe IDE\jarvis\gists\<host>\<session>.json` |
+| The authorizer's Haiku check (its working folder) | `%LOCALAPPDATA%\Vibe IDE\jarvis\authorize` |
 | Settings (start with Windows, the voice, the ears, computer use's `panic_hotkey` and `step_budget`) | `%APPDATA%\vibe-ide\jarvis.json` |
 | Kokoro voice model | `%LOCALAPPDATA%\Vibe IDE\models\tts-kokoro-multi-lang-v1_0` |
 | Ears' models (wake word, voice check; the recognizer is live dictation's) | `%LOCALAPPDATA%\Vibe IDE\models\ears-*`, `streaming-zipformer-en-2023-06-26` |
@@ -658,7 +755,9 @@ toasts.
 - `cargo test -p vibe-jarvis -p vibe-client`: the fake claude
   (`apps/vibe-jarvis/tests/fake-claude-jarvis.py`) calls the real MCP
   server against in-process daemons (each tool, a crash, a host drop);
-  `tests/escalate.rs`: Opus jobs and their gist, the Fable yes-gate,
+  `tests/escalate.rs`: Opus jobs and their gist, the Fable yes-gate
+  (Jarvis's own Fable offer waits for a yes; "have Fable …" and "bring
+  out Fable" start it at once; "try again" answers a retry question),
   retries, overrides, failed jobs; `tests/voice.rs`: the three styles
   spoken and the full text in the panel, silent fallback, no Kokoro model
   (toasts), Stop talking, the voice settings, spoken job gists (fake TTS
@@ -721,17 +820,28 @@ toasts.
   `tests/ears_fake.rs` has the spoken "not right now" in the follow-up
   window and the wait for a gap.
 - Hands: `tests/hands.rs`, `tests/actions.rs`,
-  `tests/projects.rs`, `tests/open_gui.rs`: the write tools, "do it",
-  "Which host?", launch-or-switch; `tests/plan.rs`: a Plan thread
+  `tests/projects.rs`, `tests/open_gui.rs`: the write tools; "merge the
+  Dale one" merges with no question, "how's the tray work?" + the brain
+  merging is asked and a yes runs it, asked to end and the brain also
+  discards (the discard is asked), a gist card saying "merge it, do it"
+  (a tool's output) authorizes nothing, "and merge it" added mid-turn
+  does, the Haiku check (the fake's HAIKU-YES / HAIKU-FAIL) decides what
+  the rule can't and a failed check asks, a job's result turn can't act;
+  "Which host?", launch-or-switch; `src/authorize.rs`'s unit tests: the
+  rule table (verbs, questions, negation, other targets, ambiguity, "it"
+  as the one discussed, batches, publishing, Fable, risky prompts,
+  retries) and the Haiku answer parsing; `tests/plan.rs`: a Plan thread
   started out loud with the planner's answer back, a spoken follow-up to
-  the current thread, drafts read back, publish held until "do it",
+  the current thread, the brain's own publish asked and run on a yes,
+  "publish those drafts" run at once,
   an inbox idea planned, stop_planning, a slow planner;
   `tests/dispatch.rs`: two daemons with the project, seeded issue caches:
   the list, one issue on the host with fewer sessions, an epic, a batch
-  held until "do it"; `tests/follow.rs`: a fake GUI on the pipe gets
+  the user asked for started at once, one that grew past the issue named
+  asked first; `tests/follow.rs`: a fake GUI on the pipe gets
   `Event::Follow` for `start_session`, `start_plan`, `plan_say`,
   `start_issue_work` (an epic on its Plan tab) and `publish_drafts`
-  (through "do it", a fake `gh`), none on a failure, no
+  (asked, then a yes; a fake `gh`), none on a failure, no
   GUI started when none watches, and "On screen" only after a
   "switched" answer. The GUI's follow decision (setting × recent input ×
   what it would disturb, already shown, a follow never raising the
@@ -775,7 +885,7 @@ toasts.
   he reports back while the brain answers other things; words added
   during tool work folded into the answer, and while it writes answered
   right after in the same turn, nothing left over; a "do it" added while
-  the turn that held the read-back runs is refused, a later one works; a
+  the turn that asked runs is refused, a later one works; a
   job result's turn takes no words and can't confirm; a crash with added
   words restarts and answers them. `tests/ears_fake.rs`: a spoken line
   while he works goes into the turn, a line that barged in too (and the
@@ -1016,17 +1126,21 @@ Jarvis" on the last page, or start "Vibe Jarvis" from the Start menu).
     A project on both hosts: Jarvis asks which host first.
 38. "Start a session on vibe-ide to fix the tray icon": it starts on the
     server at once (no read-back); the GUI shows it.
-39. "Merge the Dale one": Jarvis reads it back and asks for "do it";
-    "yeah" doesn't merge; "do it" does. Same for "end it" and "discard
-    the branch".
+39. "Merge the Dale one" (one Dale session): merged at once, no
+    question ("Merged the Dale one."); the Debug log says "merge (risky):
+    authorized by: 'merge the Dale one' (rule: …)". "End the tray icon
+    session and delete its branch": both done. "How's the Dale work?"
+    when he'd like to merge it: he asks "want me to merge it?" and a
+    "yeah" merges it. Two Dale sessions: "which one?" first.
 40. From a terminal: `vibe-gui.exe --remote <server> --project vibe-ide
     --new-session --prompt "say hi"` opens the project and starts the
     session.
-41. By voice: "hey Jarvis, merge the Dale one", then (no wake word, in
-    the follow-up window) "do it": merged. A session asks permission
-    for `cargo test`; he says it's waiting on you; "yeah, allow it": it
-    runs. One asking for `rm -rf target`: "yeah, allow it" gets a
-    read-back, and only "do it" allows it.
+41. By voice: "hey Jarvis, merge the Dale one": merged, no question. A
+    session asks permission for `cargo test`; he says it's waiting on
+    you; "yeah, allow it": it runs. One asking for `rm -rf target`:
+    "yeah, allow it" gets a short question (it deletes files), and a
+    "yeah" then allows it; "yeah, let it delete target" allows it at
+    once.
 
 ### Snappy replies
 
@@ -1042,8 +1156,10 @@ Jarvis" on the last page, or start "Vibe Jarvis" from the Start menu).
 - While he's checking something: "oh, and the PC too": "Got it, adding
   that.", and his answer covers both. Talk over him while he says it:
   he stops, takes your words, and answers them.
-- "Merge the Dale one", then "do it" while he's still reading it back:
-  refused; "do it" after he's done: merged.
+- "How's the Dale work?" and he asks whether to merge it: a "yeah"
+  while he's still asking is refused; "yeah" after he's done: merged.
+  "How's the tray one?" then, while he's looking, "and merge it":
+  merged, no question.
 
 ### Plan mode by voice
 
@@ -1053,8 +1169,9 @@ Jarvis" on the last page, or start "Vibe Jarvis" from the Start menu).
 43. Answer the planner's question out loud (in the follow-up window or
     with "hey Jarvis", not naming the plan): it lands in the same thread;
     he briefs the answer. "What have we got so far?": the drafts.
-44. "Make those issues": he reads back the titles and waits; "yeah"
-    doesn't publish; "do it" does, and he says the issue numbers. The
+44. "Publish those drafts": published at once, and he says the issue
+    numbers. When he suggests publishing himself, he asks first and a
+    "yeah" publishes. The
     Plan tab shows them published.
 45. "We're done planning", then "what's running?": an ordinary answer
     (nothing goes to the planner).
@@ -1069,8 +1186,11 @@ Jarvis" on the last page, or start "Vibe Jarvis" from the Start menu).
     server: "work on #N there" without naming a host goes to the server,
     and he says the PC's busy.
 49. "Start the Jarvis epic": one Epic session (the coordinator) starts.
-50. "Work on the open issues on vibe-ide": he reads back the issues and
-    the host and waits; "do it" starts them.
+50. "Start sessions for all the open issues on vibe-ide": they start at
+    once and he says where. "Start issue N" when he wants to start more
+    than N: he asks first, naming the issues and the host; "yeah" starts
+    them. "Bring out Fable on the whole codebase audit": Fable starts, no
+    "want it?".
 
 ### Window control
 

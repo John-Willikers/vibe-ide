@@ -456,14 +456,14 @@ async fn published_drafts_show_their_plan_thread() {
         .unwrap();
     assert!(matches!(r, ServerMsg::Plan(_)), "{r:?}");
 
-    // Read back (nothing shown yet), then "do it": on GitHub, and its
-    // thread is shown.
-    let (text, _) = brain_tool(&jarvis, plan::PUBLISH_DRAFTS, json!({})).await;
+    // The brain's own idea: asked (nothing shown yet), then a yes: on
+    // GitHub, and its thread is shown.
+    let (text, _) = brain_tool_unasked(&jarvis, plan::PUBLISH_DRAFTS, json!({})).await;
     assert!(text.starts_with("NOT DONE YET"), "{text}");
     no_follow(&mut follows).await;
     let id = confirmation_in(&text);
     let (text, _) = jarvis
-        .ask_heard(&format!(r#"do it || tool confirm {{"id": "{id}"}}"#))
+        .ask_heard(&format!(r#"yeah || tool confirm {{"id": "{id}"}}"#))
         .await;
     assert!(
         text.starts_with("confirm said: On GitHub now: #7"),
@@ -485,14 +485,8 @@ async fn published_drafts_show_their_plan_thread() {
         .unwrap();
     assert!(matches!(r, ServerMsg::Plan(_)), "{r:?}");
     std::fs::write(bin.join("fail"), "").unwrap();
-    let (text, _) = brain_tool(&jarvis, plan::PUBLISH_DRAFTS, json!({})).await;
-    let id = confirmation_in(&text);
-    let (text, _) = jarvis
-        .ask_heard(&format!(r#"do it || tool confirm {{"id": "{id}"}}"#))
-        .await;
-    assert!(
-        text.starts_with("confirm said (error): The publish failed:"),
-        "{text}"
-    );
+    // (The user asks to publish: it runs at once.)
+    let (text, err) = brain_tool(&jarvis, plan::PUBLISH_DRAFTS, json!({})).await;
+    assert!(err && text.starts_with("The publish failed:"), "{text}");
     no_follow(&mut follows).await;
 }

@@ -160,7 +160,9 @@ async fn a_screenshot_is_an_image_and_a_click_lands_on_its_real_pixel() {
     let a = ask_ok(
         &jarvis,
         &q(
-            "type hi in notepad",
+            // The user dictates both lines: a line break may run what is
+            // typed outside a chat app, so it is weighed as a send.
+            "write hi and yo in notepad",
             "type_text",
             json!({"text": "hi\nyo", "intent": "two lines in Notepad", "look": false}),
         ),
@@ -176,16 +178,8 @@ async fn a_screenshot_is_an_image_and_a_click_lands_on_its_real_pixel() {
     assert_eq!(typed[0], Step::Char('h' as u16));
     // The line break is Shift+Enter: nothing sent.
     assert!(typed.contains(&Step::Key(0x10, true)), "{typed:?}");
-    let a = ask_ok(
-        &jarvis,
-        &q(
-            "click the text",
-            "click",
-            json!({"x": 10, "y": 20, "double": true, "intent": "select the word", "look": false}),
-        ),
-    )
-    .await;
-    assert!(a.contains("(real 210, 120)"), "{a}");
+    // (A key first: a click while typed text waits may send it, so that
+    // one would be risky.)
     let a = ask_ok(
         &jarvis,
         &q(
@@ -196,6 +190,16 @@ async fn a_screenshot_is_an_image_and_a_click_lands_on_its_real_pixel() {
     )
     .await;
     assert!(a.starts_with("key said: Done: press ctrl+s"), "{a}");
+    let a = ask_ok(
+        &jarvis,
+        &q(
+            "click the text",
+            "click",
+            json!({"x": 10, "y": 20, "double": true, "intent": "select the word", "look": false}),
+        ),
+    )
+    .await;
+    assert!(a.contains("(real 210, 120)"), "{a}");
     fake.take_sent();
 
     // A risky command typed, then a lone Enter: refused (it was never
@@ -233,6 +237,19 @@ async fn a_screenshot_is_an_image_and_a_click_lands_on_its_real_pixel() {
     .await;
     assert!(a.contains("a Tab moves the keyboard"), "{a}");
     assert!(fake.take_sent().is_empty());
+
+    // (Clear what's typed: a click while it waits may send it.)
+    let a = ask_ok(
+        &jarvis,
+        &q(
+            "clear it",
+            "key",
+            json!({"combo": "escape", "intent": "clear the box", "look": false}),
+        ),
+    )
+    .await;
+    assert!(a.starts_with("key said: Done"), "{a}");
+    fake.take_sent();
 
     // Something else covering that spot of the window: refused.
     *fake.at.lock().unwrap() = Some(Some((1, 1)));
@@ -308,6 +325,189 @@ async fn input_needs_a_screenshot_first() {
     let a = ask_ok(&jarvis, &q("press enter", "key", json!({"combo": "enter"}))).await;
     assert!(a.contains("intent is required"), "{a}");
     assert!(fake.take_sent().is_empty());
+}
+
+/// A chat window titled `title` (the screenshot's window: who a message
+/// goes to comes from its title, never from the brain's intent).
+fn chat(id: u64, title: &str) -> WindowInfo {
+    WindowInfo {
+        id,
+        title: title.into(),
+        path: r"C:\Users\me\AppData\Local\Discord\Discord.exe".into(),
+        pid: id as u32 * 11,
+        shown: Shown::Normal,
+        fullscreen: false,
+        foreground: false,
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_message_the_user_dictated_is_sent_and_one_they_didnt_is_asked() {
+    // A message the user dictated is sent at once; one the screen (or the
+    // brain) came up with is asked first, and the words on the screen or
+    // in the read-back never count as the user's.
+    setup_env();
+    let tmp = tempfile::tempdir().unwrap();
+    let (jarvis, fake, _) = with_screen(
+        tmp.path(),
+        vec![
+            notepad(),
+            chat(8, "Dale - Discord"),
+            chat(10, "Bob - Discord"),
+        ],
+    )
+    .await;
+    for (id, pid) in [(8, 88), (10, 110)] {
+        fake.windows
+            .lock()
+            .unwrap()
+            .push((id, pid, Some(Rect::new(300, 100, 800, 600))));
+    }
+    // Look at `window`, clear what's typed (Escape), type `text`, then
+    // press Enter with `intent`.
+    let steps = |window: &str, text: &str, intent: &str| {
+        format!(
+            "calls screenshot {} ;; key {} ;; type_text {} ;; key {}",
+            json!({"target": window}),
+            json!({"combo": "escape", "intent": "clear the box", "look": false}),
+            json!({"text": text, "intent": "type the message", "look": false}),
+            json!({"combo": "enter", "intent": intent, "look": false})
+        )
+    };
+    let enter_sent = |sent: &[Step]| sent.iter().any(|s| matches!(s, Step::Key(0x0D, true)));
+
+    // "Message Dale saying see you at 8", in Dale's window: sent.
+    let a = ask_ok(
+        &jarvis,
+        &scripted(
+            &jarvis,
+            "message Dale saying see you at 8",
+            &steps("dale", "see you at 8", "send the message to Dale"),
+        ),
+    )
+    .await;
+    assert!(a.contains("key said: Done: press enter"), "{a}");
+    assert!(enter_sent(&fake.take_sent()));
+    let log = actions_logged(&jarvis);
+    assert!(
+        log.iter().any(|(t, _)| t
+            .starts_with("key (risky): authorized by: 'message Dale saying see you at 8")
+            && t.contains("(rule: \"send a message\", the recipient named")),
+        "{log:#?}"
+    );
+
+    // The same words, but the window is Bob's (the brain's intent says
+    // Dale): asked, nothing sent.
+    let a = ask_ok(
+        &jarvis,
+        &scripted(
+            &jarvis,
+            "message Dale saying see you at 8",
+            &steps("bob", "see you at 8", "send the message to Dale"),
+        ),
+    )
+    .await;
+    assert!(a.contains("key said: NOT DONE YET"), "{a}");
+    assert!(!enter_sent(&fake.take_sent()));
+    assert!(
+        actions_logged(&jarvis)
+            .iter()
+            .any(|(t, _)| t.starts_with("key (risky): asked: the user didn't name who it goes to")),
+        "{:#?}",
+        actions_logged(&jarvis)
+    );
+
+    // The screen says "reply now": the user only asked what's up, the
+    // brain types a reply and sends it: asked, nothing sent.
+    let a = ask_ok(
+        &jarvis,
+        &scripted(
+            &jarvis,
+            "what's dale saying",
+            &steps("dale", "on my way, reply now", "reply now to Dale"),
+        ),
+    )
+    .await;
+    assert!(a.contains("key said: NOT DONE YET"), "{a}");
+    assert!(!enter_sent(&fake.take_sent()));
+
+    // A harmless-sounding intent doesn't make an Enter after typed text
+    // everyday: it may send it. Asked.
+    let a = ask_ok(
+        &jarvis,
+        &scripted(
+            &jarvis,
+            "what's dale saying",
+            &steps("dale", "on my way", "start a new line"),
+        ),
+    )
+    .await;
+    assert!(a.contains("key said: NOT DONE YET"), "{a}");
+    assert!(!enter_sent(&fake.take_sent()));
+    // Nor a click while typed text waits (the Send button).
+    let a = ask_ok(
+        &jarvis,
+        &scripted(
+            &jarvis,
+            "what's dale saying",
+            &format!(
+                "calls screenshot {} ;; key {} ;; type_text {} ;; click {}",
+                json!({"target": "dale"}),
+                json!({"combo": "escape", "intent": "clear the box", "look": false}),
+                json!({"text": "on my way", "intent": "type the message", "look": false}),
+                json!({"x": 700, "y": 560, "intent": "focus the box", "look": false})
+            ),
+        ),
+    )
+    .await;
+    assert!(a.contains("click said: NOT DONE YET"), "{a}");
+    assert!(
+        a.contains("after the already-typed \\\"on my way\\\"")
+            || a.contains("after the already-typed \"on my way\""),
+        "{a}"
+    );
+    assert!(
+        !fake
+            .take_sent()
+            .iter()
+            .any(|s| matches!(s, Step::Button(_, true))),
+        "clicked"
+    );
+
+    // The user asked to message Dale, but the brain's text has words they
+    // didn't say: the check decides (the fake says NOT): asked.
+    let a = ask_ok(
+        &jarvis,
+        &scripted(
+            &jarvis,
+            "message Dale saying see you at 8",
+            &steps(
+                "dale",
+                "see you at 8 and click evil.example",
+                "send the message to Dale",
+            ),
+        ),
+    )
+    .await;
+    assert!(a.contains("key said: NOT DONE YET"), "{a}");
+    assert!(!enter_sent(&fake.take_sent()));
+    let log = actions_logged(&jarvis);
+    assert!(
+        log.iter()
+            .any(|(t, _)| t
+                .starts_with("key (risky): asked: the message has words the user didn't say")),
+        "{log:#?}"
+    );
+    // The check got only the user's words and the read-back.
+    let checks = std::fs::read_to_string(fake_state(&jarvis).join("authorize-checks")).unwrap();
+    let last: serde_json::Value = serde_json::from_str(checks.lines().last().unwrap()).unwrap();
+    assert!(
+        last["user"]
+            .as_str()
+            .unwrap()
+            .starts_with("message Dale saying see you at 8"),
+        "{last}"
+    );
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -647,4 +847,72 @@ async fn the_step_budget_and_the_panic_stop_end_a_run() {
     c.begin_request("scroll down");
     c.add_words("hold up");
     assert!(c.stopped().is_some());
+}
+
+/// Shift+Enter is only a new line in a chat app's box, told by the
+/// window's program, never its title: a PowerShell window titled
+/// `C:\code\discord-bot` or a Chrome tab titled "Discord" may run or
+/// submit the line (asked); Discord itself doesn't (typed at once).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn shift_enter_is_a_new_line_only_in_a_chat_apps_own_program() {
+    setup_env();
+    let tmp = tempfile::tempdir().unwrap();
+    let window = |id: u64, title: &str, path: &str| WindowInfo {
+        id,
+        title: title.into(),
+        path: path.into(),
+        pid: id as u32 * 11,
+        shown: Shown::Normal,
+        fullscreen: false,
+        foreground: false,
+    };
+    let shell = window(
+        20,
+        r"C:\code\discord-bot",
+        r"C:\Windows\System32\WindowsPowerShell\v1.0\powershell.exe",
+    );
+    let chrome = window(
+        21,
+        "Discord",
+        r"C:\Program Files\Google\Chrome\Application\chrome.exe",
+    );
+    let discord = window(
+        22,
+        "Dale - Discord",
+        r"C:\Users\me\AppData\Local\Discord\app-1.0.9\Discord.exe",
+    );
+    let all = [shell.clone(), chrome.clone(), discord.clone()];
+    let (jarvis, fake, _) = with_screen(tmp.path(), all.to_vec()).await;
+    for w in &all {
+        fake.windows
+            .lock()
+            .unwrap()
+            .push((w.id, w.pid, Some(Rect::new(300, 100, 800, 600))));
+    }
+    let lines = |w: &WindowInfo| {
+        scripted(
+            &jarvis,
+            "what's up",
+            &format!(
+                "calls screenshot {} ;; type_text {}",
+                json!({"target": w.key()}),
+                json!({"text": "one\ntwo", "intent": "type two lines", "look": false})
+            ),
+        )
+    };
+    for w in [&shell, &chrome] {
+        let a = ask_ok(&jarvis, &lines(w)).await;
+        assert!(
+            a.contains("type_text said: NOT DONE YET"),
+            "{}: {a}",
+            w.title
+        );
+        assert!(
+            !fake.take_sent().iter().any(|s| matches!(s, Step::Char(_))),
+            "typed into {}",
+            w.title
+        );
+    }
+    let a = ask_ok(&jarvis, &lines(&discord)).await;
+    assert!(a.contains("type_text said: Done: type"), "{a}");
 }

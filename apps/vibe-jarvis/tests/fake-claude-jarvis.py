@@ -11,6 +11,11 @@ Each user message is `<context>...</context>\\n\\n<style>S</style>\\n<question>`
                      and tool_result, then answer "NAME said: <result>"
                      (an image in the result shows as "[image MIME WxH]")
   tools A, B         call A then B (empty arguments), answer with both
+  calls A {json} ;; B {json}
+                     call A then B with those arguments, answer with both
+  afterwords SECS TOOL {json}
+                     reply first, take more user messages for SECS (folded
+                     in), then call TOOL
   find QUERY         find_work QUERY, then answer like Sonnet picks: the one
                      clear match, "which one: the A one or the B one?", or
                      an offer to search the transcripts
@@ -30,6 +35,8 @@ Each user message is `<context>...</context>\\n\\n<style>S</style>\\n<question>`
   WORDS || answer it like Sonnet after he spoke up about a prompt: the
                      session in the context's "You last spoke up" line gets
                      answer_prompt with WORDS
+  WORDS || script N  the user said WORDS; do what <state>/script-N says
+                     (so the gate hears only WORDS, not the tool names)
   WORDS || ANY       the user said WORDS; do ANY of the above
                      (a job whose request has "AFTER: tool A {json} ;; tool B
                      {json}": its result turn calls those tools)
@@ -74,6 +81,12 @@ With a --system-prompt starting "You are Jarvis's ears" it is the ears'
 <line>...</line><how>...</how>): ABOUT when the line has " he ", "told", "jarvis is" or
 "said" in it, UNCLEAR when it has under two words, else TO_ME; each check
 is appended to <state>/ears-checks (with the <last> exchange it got).
+
+With a --system-prompt starting "You are Jarvis's authorizer" it is the
+authorizer's check (the user's lines in <user>, the action in <action>):
+AUTHORIZED when the user's words have HAIKU-YES in them, an error for
+HAIKU-FAIL, a 30 s wait for HAIKU-SLOW, else NOT; each check is appended to
+<state>/authorize-checks.
 
 Every brain start appends its argv (JSON) to <state>/starts, the state folder
 being --fake-state=DIR (or $FAKE_JARVIS_STATE); every job appends
@@ -331,6 +344,11 @@ def turn(n, line):
     words = q
     if " || " in q:
         words, q = (x.strip() for x in q.split(" || ", 1))
+    # "script N": the script is in <state>/script-N (so the user's words,
+    # which the app's gate hears, don't have the script's tool names).
+    if q.startswith("script ") and STATE:
+        with open(os.path.join(STATE, "script-" + q[len("script "):].split()[0])) as f:
+            q = f.read().strip()
     out({"type": "system", "subtype": "init", "model": "claude-sonnet-5", "session_id": "fake", "cwd": os.getcwd()})
     replay(line)
     if DELAY:
@@ -414,6 +432,28 @@ def turn(n, line):
         return
     if q.startswith("report "):
         say(f"msg_{n}", report(q[len("report "):].strip()))
+        result()
+        return
+    if q.startswith("calls "):
+        # Several tool calls with arguments, one after the other:
+        #   calls A {json} ;; B {json}
+        answers = []
+        for i, call in enumerate(q[len("calls "):].split(" ;; ")):
+            name, _, raw = call.strip().partition(" ")
+            text, is_error = call_tool(n, i, name, json.loads(raw) if raw.strip() else {})
+            answers.append(f"{name} said{' (error)' if is_error else ''}: {text}")
+        say(f"msg_{n}_end", "\n".join(answers))
+        result()
+        return
+    if q.startswith("afterwords "):
+        # Reply first, take more words for SECS, then call TOOL:
+        #   afterwords SECS TOOL {json}
+        secs, _, rest = q[len("afterwords "):].partition(" ")
+        name, _, raw = rest.strip().partition(" ")
+        stream_say(f"msg_{n}", ["<spoken>Looking, ", "one sec.</spoken>"], 0.02)
+        take_more(float(secs))
+        text, is_error = call_tool(n, 1, name, json.loads(raw) if raw.strip() else {})
+        say(f"msg_{n}_end", f"{name} said{' (error)' if is_error else ''}: {text}")
         result()
         return
     if q.startswith("tool "):
@@ -542,6 +582,26 @@ def ears_check():
     out({"type": "result", "subtype": "success", "is_error": False, "result": verdict})
 
 
+def authorize_check():
+    """The authorizer's check: the user's lines and an action in, one
+    word out. AUTHORIZED when the user's words have HAIKU-YES; an error
+    for HAIKU-FAIL; 30 s of nothing for HAIKU-SLOW; else NOT. Each check
+    is appended to <state>/authorize-checks."""
+    prompt = sys.stdin.read()
+    user = prompt.split("<user>", 1)[-1].split("</user>", 1)[0].strip()
+    action = prompt.split("<action>", 1)[-1].split("</action>", 1)[0].strip()
+    if STATE:
+        with open(os.path.join(STATE, "authorize-checks"), "a") as f:
+            f.write(json.dumps({"user": user, "action": action, "argv": ARGS}) + "\n")
+    if "HAIKU-SLOW" in user:
+        time.sleep(30)
+    if "HAIKU-FAIL" in user:
+        out({"type": "result", "subtype": "success", "is_error": True, "result": "Overloaded"})
+        return
+    verdict = "AUTHORIZED" if "HAIKU-YES" in user else "NOT"
+    out({"type": "result", "subtype": "success", "is_error": False, "result": verdict})
+
+
 def model_of():
     for i, a in enumerate(ARGS):
         if a == "--model" and i + 1 < len(ARGS):
@@ -587,6 +647,9 @@ def job(model, line):
 if __name__ == "__main__":
     if "--system-prompt" in ARGS and ARGS[ARGS.index("--system-prompt") + 1].startswith("You are Jarvis's ears"):
         ears_check()
+        sys.exit(0)
+    if "--system-prompt" in ARGS and ARGS[ARGS.index("--system-prompt") + 1].startswith("You are Jarvis's authorizer"):
+        authorize_check()
         sys.exit(0)
     if "--output-format" in ARGS and ARGS[ARGS.index("--output-format") + 1] == "json":
         gist_writer()

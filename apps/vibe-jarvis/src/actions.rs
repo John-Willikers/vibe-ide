@@ -1,9 +1,11 @@
 //! Jarvis's hands: the write tools (start, stop and end sessions, answer
 //! their prompts, merge, discard a branch), sending the same client
 //! messages the GUI sends, behind the safety tiers of [`crate::gate`]:
-//! [`call`] runs everyday actions at once and holds risky ones for the
-//! user's "do it" (`confirm`). Every action, its tier and its
-//! confirmation goes in the debug log.
+//! [`call`] runs everyday actions at once, and risky ones at once only when
+//! the user's own words asked for them ([`crate::authorize`]); else it
+//! holds them for a confirm question and the user's yes (`confirm`). Every
+//! action, its tier, who authorized it or why it was asked goes in the
+//! debug log.
 
 use std::path::Path;
 use std::sync::Arc;
@@ -82,7 +84,7 @@ pub fn specs() -> Vec<ToolSpec> {
         ToolSpec {
             name: END_SESSION,
             description: "End a session: its agent stops and its worktree is removed; its branch \
-                          is kept (with any unmerged commits). Risky: needs the user's \"do it\" (see confirm).",
+                          is kept (with any unmerged commits). Risky: runs when the user asked for it, else held for their yes (see confirm).",
             schema: json!({
                 "type": "object",
                 "properties": {"session": session_arg()},
@@ -93,7 +95,7 @@ pub fn specs() -> Vec<ToolSpec> {
         },
         ToolSpec {
             name: DISCARD_BRANCH,
-            description: "End a session and delete its branch: its unmerged work is thrown away. Risky: needs the user's \"do it\" (see confirm).",
+            description: "End a session and delete its branch: its unmerged work is thrown away. Risky: runs when the user asked for it, else held for their yes (see confirm).",
             schema: json!({
                 "type": "object",
                 "properties": {"session": session_arg()},
@@ -105,7 +107,7 @@ pub fn specs() -> Vec<ToolSpec> {
         ToolSpec {
             name: MERGE,
             description: "Merge a session's branch into its base branch (locally), or push it and \
-                          open a pull request. Risky: needs the user's \"do it\" (see confirm).",
+                          open a pull request. Risky: runs when the user asked for it, else held for their yes (see confirm).",
             schema: json!({
                 "type": "object",
                 "properties": {
@@ -138,9 +140,10 @@ pub fn specs() -> Vec<ToolSpec> {
         },
         ToolSpec {
             name: CONFIRM,
-            description: "Run a risky action that was read back to the user, by its confirmation id. \
-                          Only after the user answered the read-back with \"do it\": anything else \
-                          (\"yeah\", \"sure\") is refused, and so is calling it before they answered.",
+            description: "Run a risky action the app held because the user hadn't asked for it, by \
+                          its confirmation id, once you asked them and their answer is a yes \
+                          (\"yeah\", \"go ahead\", \"do it\"). Anything else is refused, and so is \
+                          calling it before they answered.",
             schema: json!({
                 "type": "object",
                 "properties": {"id": {"type": "string", "description": "The confirmation id the risky tool returned (like c1)."}},
@@ -161,8 +164,8 @@ pub fn is_action(name: &str) -> bool {
         || crate::dispatch::is_dispatch_action(name)
 }
 
-/// Whether calling `name` with `args` may end in a read-back held for
-/// "do it" (a risky write tool; `confirm` runs a held one, it holds none).
+/// Whether calling `name` with `args` may end in a confirm question held
+/// for the user's yes (a risky write tool; `confirm` runs a held one, it holds none).
 pub fn may_hold(pool: &HostPool, name: &str, args: &Value) -> bool {
     is_action(name) && name != CONFIRM && classify(pool, name, &without_pins(args)).0 == Tier::Risky
 }
@@ -254,6 +257,21 @@ pub fn yes_or_no(answer: &str) -> Option<bool> {
     } else {
         None
     }
+}
+
+/// [`classify`] with the app's state: a computer-use step is weighed with
+/// the text typed and not yet sent ([`crate::computer::classify_with`]:
+/// an Enter or a click then may send it, whatever the intent says).
+pub fn classify_in(hands: &Hands<'_>, name: &str, args: &Value) -> (Tier, Option<String>) {
+    if crate::computer::is_input(name) {
+        return crate::computer::classify_with(
+            name,
+            args,
+            &hands.computer.typed(),
+            &hands.computer.shot_exe(),
+        );
+    }
+    classify(hands.pool, name, args)
 }
 
 /// How risky write tool `name(args)` is, and why when risky.
@@ -405,23 +423,27 @@ pub struct Hands<'a> {
     pub plans: &'a crate::plan::PlanDesk,
     /// The PC's windows ([`crate::desktop`]).
     pub windows: &'a Arc<dyn crate::desktop::WindowBackend>,
+    /// The gist cards (what each session is called, for the authorizer).
+    pub gists: &'a crate::gists::GistStore,
+    /// The authorizer's Haiku check ([`crate::authorize`]).
+    pub haiku: &'a crate::authorize::Haiku,
     /// Computer use on the PC ([`crate::computer`]).
     pub computer: &'a Arc<crate::computer::Computer>,
 }
 
 /// Write tool `name(args)` from Claude, through the gate: everyday ones
-/// run, risky ones are held for "do it"; `confirm` runs a held one. All of
-/// them refuse unless `user_turn` (the brain is answering the user's own
-/// words, see [`crate::brain::Brain::in_user_turn`]).
+/// run; risky ones run when the user's own words asked for them
+/// ([`crate::authorize`]) and are held for a confirm question otherwise;
+/// `confirm` runs a held one after the user's yes. All of them refuse
+/// unless `user_turn` (the brain is answering the user's own words, see
+/// [`crate::brain::Brain::in_user_turn`]).
 pub async fn call(
     hands: &Hands<'_>,
     user_turn: bool,
     name: &str,
     args: &Value,
 ) -> Result<String, String> {
-    let Hands {
-        pool, gate, hub, ..
-    } = *hands;
+    let Hands { gate, hub, .. } = *hands;
     // Only in a turn the user started (their words in front of the
     // brain): not while it reads a job's result, not from another client.
     if !user_turn {
@@ -447,31 +469,57 @@ pub async fn call(
         };
         hub.debug(
             DebugKind::Action,
-            &format!("{} (risky): confirmed with \"do it\" ({id})", held.tool),
+            &format!("{} (risky): confirmed with a yes ({id})", held.tool),
             &held.readback,
         );
+        let key = action_of(hands, &held.tool, &held.args, &held.readback).key();
         let result = run_with(hands, &held.tool, &held.args, true).await;
+        if result.is_err() {
+            gate.failed(&key);
+        }
         log_result(hub, &held.tool, &result);
         return result;
     }
     // The pins are the gate's, set by `prepare` on what was read back:
     // from Claude they'd aim a plain yes past the risky re-check.
     let args = &without_pins(args);
-    let (tier, why) = classify(pool, name, args);
+    let (tier, why) = classify_in(hands, name, args);
     if tier == Tier::Risky {
         let why = why.unwrap_or_default();
         let (exact, readback) = prepare(hands, name, args, &why).await?;
-        let id = gate.hold(name, exact, &readback);
-        hub.debug(
-            DebugKind::Action,
-            &format!("{name} (risky): held for \"do it\" ({id})"),
-            &readback,
-        );
-        return Ok(format!(
-            "NOT DONE YET: this needs the user's confirmation. Read it back to them: \"{readback}\". \
-             Ask them to say \"do it\". Only when they answer \"do it\", call confirm with id \"{id}\"; \
-             anything else and it doesn't happen."
-        ));
+        let action = action_of(hands, name, &exact, &readback);
+        let said = gate.said();
+        let decision =
+            crate::authorize::decide(hands.haiku, &said, &action, &live_sessions(hands)).await;
+        match decision {
+            crate::authorize::Decision::Authorized { words, how } => {
+                hub.debug(
+                    DebugKind::Action,
+                    &format!("{name} (risky): authorized by: '{words}' ({how})"),
+                    &readback,
+                );
+                let result = run_with(hands, name, &exact, true).await;
+                if result.is_err() {
+                    gate.failed(&action.key());
+                }
+                log_result(hub, name, &result);
+                return result;
+            }
+            crate::authorize::Decision::Ask(asked) => {
+                let id = gate.hold(name, exact, &readback);
+                hub.debug(
+                    DebugKind::Action,
+                    &format!("{name} (risky): asked: {asked} ({id})"),
+                    &readback,
+                );
+                return Ok(format!(
+                    "NOT DONE YET: the user didn't ask for this ({asked}). Ask them in one short \
+                     question whether to do it: \"{readback}\". Only when their next words are a \
+                     yes (\"yeah\", \"go ahead\", \"do it\"), call confirm with id \"{id}\"; \
+                     anything else and it doesn't happen."
+                ));
+            }
+        }
     }
     hub.debug(
         DebugKind::Action,
@@ -497,6 +545,195 @@ pub fn without_pins(args: &Value) -> Value {
         }
     }
     args
+}
+
+/// What session `s` on `slot` is called, for the authorizer: its title,
+/// branch, project, id, issues and its gist card's title and keywords.
+pub fn session_names(hands: &Hands<'_>, slot: &Slot, s: &SessionInfo) -> Vec<String> {
+    let project = slot
+        .lock()
+        .projects
+        .iter()
+        .find(|p| p.id == s.project_id)
+        .map(|p| p.name.clone())
+        .unwrap_or_default();
+    let card = hands.gists.get(&slot.spec.key, &s.id);
+    let mut texts: Vec<String> = vec![
+        session_name(s),
+        s.title.clone().unwrap_or_default(),
+        s.branch.clone(),
+        project,
+        s.id.clone(),
+    ];
+    texts.extend(s.issues.iter().map(u64::to_string));
+    if let Some(c) = card {
+        texts.push(c.title.clone());
+        texts.extend(c.keywords.iter().cloned());
+    }
+    let refs: Vec<&str> = texts.iter().map(String::as_str).collect();
+    crate::authorize::names_of(&refs)
+}
+
+/// Every session on the connected hosts, by its key and names (the
+/// authorizer tells a named target from another one called the same).
+pub fn live_sessions(hands: &Hands<'_>) -> Vec<(String, Vec<String>)> {
+    let mut out = Vec::new();
+    for slot in hands.pool.hosts() {
+        let sessions: Vec<SessionInfo> = slot.lock().sessions.values().cloned().collect();
+        for s in sessions {
+            out.push((
+                crate::authorize::session_key(&slot.spec.key, &s.id),
+                session_names(hands, &slot, &s),
+            ));
+        }
+    }
+    out
+}
+
+/// The risk in a risky prompt or answer ([`risky_text`]) and the risky
+/// words themselves, from the exact call (a pinned permission prompt's
+/// own words too).
+fn risk_of(pool: &HostPool, name: &str, exact: &Value) -> (&'static str, String) {
+    let of = |t: &str| risky_text(t).map(|why| (why, t.to_string()));
+    let found = match name {
+        START_SESSION | OPEN_GUI => arg(exact, "prompt").and_then(of),
+        _ => arg(exact, "answer").and_then(of).or_else(|| {
+            let (slot, s) = session_of(pool, exact).ok()?;
+            let ask = match arg(exact, "request_id") {
+                Some(rid) => slot.lock().permissions.get(rid).cloned(),
+                None => waiting_permission(&slot, &s.id),
+            }?;
+            risky_text(&format!("{} {}", ask.tool_name, ask.summary))
+                .map(|why| (why, ask.summary.clone()))
+        }),
+    };
+    found.unwrap_or(("it is risky", String::new()))
+}
+
+/// Risky call `name(exact)` (made exact by [`prepare`]) as the authorizer
+/// weighs it: what kind of action, on what, and its read-back.
+pub fn action_of(
+    hands: &Hands<'_>,
+    name: &str,
+    exact: &Value,
+    readback: &str,
+) -> crate::authorize::Action {
+    use crate::authorize::{Family, Target};
+    let pool = hands.pool;
+    let session_target = || match session_of(pool, exact) {
+        Ok((slot, s)) => Target::Session {
+            key: crate::authorize::session_key(&slot.spec.key, &s.id),
+            names: session_names(hands, &slot, &s),
+        },
+        Err(_) => Target::Session {
+            key: format!("session:?/{}", arg(exact, "session").unwrap_or_default()),
+            names: Vec::new(),
+        },
+    };
+    let mut command = String::new();
+    let mut risk = || {
+        let (why, text) = risk_of(pool, name, exact);
+        command = text;
+        Family::Risk(why)
+    };
+    let (family, target) = match name {
+        MERGE if exact.get("pull_request").and_then(Value::as_bool) == Some(true) => {
+            (Family::PullRequest, session_target())
+        }
+        MERGE => (Family::Merge, session_target()),
+        END_SESSION => (Family::End, session_target()),
+        DISCARD_BRANCH => (Family::Discard, session_target()),
+        ANSWER_PROMPT => (risk(), session_target()),
+        START_SESSION | OPEN_GUI => {
+            let host = arg(exact, "host").unwrap_or_default();
+            let id = arg(exact, "project").unwrap_or_default();
+            let project = pool
+                .hosts()
+                .into_iter()
+                .find(|s| s.spec.key == host)
+                .and_then(|s| s.lock().projects.iter().find(|p| p.id == id).cloned())
+                .map_or_else(|| id.to_string(), |p| p.name);
+            (
+                risk(),
+                Target::Project {
+                    names: crate::authorize::names_of(&[&project]),
+                },
+            )
+        }
+        crate::plan::PUBLISH_DRAFTS => {
+            let host = arg(exact, "host").unwrap_or_default();
+            let thread = arg(exact, "thread").unwrap_or_default();
+            let names = pool
+                .hosts()
+                .into_iter()
+                .find(|s| s.spec.key == host)
+                .and_then(|s| s.lock().sessions.get(thread).cloned())
+                .map(|s| crate::authorize::names_of(&[&session_name(&s)]))
+                .unwrap_or_default();
+            let current = hands
+                .plans
+                .current()
+                .is_some_and(|c| c.thread_id == thread && c.host == host);
+            (
+                Family::Publish,
+                Target::Thread {
+                    key: crate::authorize::thread_key(host, thread),
+                    names,
+                    current,
+                },
+            )
+        }
+        crate::dispatch::START_ISSUE_WORK => (
+            Family::StartWork,
+            Target::Issues {
+                numbers: crate::dispatch::issues_arg(exact),
+                per_child: arg(exact, "mode") == Some("per_child"),
+            },
+        ),
+        // Computer use sending a message: the text that goes (all of it,
+        // what's typed and not sent yet) and who it goes to.
+        n if crate::computer::is_input(n)
+            && crate::computer::classify_with(
+                n,
+                exact,
+                &hands.computer.typed(),
+                &hands.computer.shot_exe(),
+            )
+            .1
+            .as_deref()
+                == Some(crate::computer::SENDS) =>
+        {
+            let mut text = hands.computer.typed();
+            if n == crate::computer::TYPE_TEXT {
+                text.push_str(arg(exact, "text").unwrap_or_default());
+            }
+            // Who gets it, from the app's own state only: the title of the
+            // window the screenshot was of (never the brain's intent). A
+            // whole-screen or monitor shot names nobody.
+            let title = match hands.computer.last_shot().map(|s| s.area) {
+                Some(crate::computer::Area::Window { title, .. }) => title,
+                _ => String::new(),
+            };
+            (
+                Family::Send,
+                Target::Message {
+                    text,
+                    to: crate::authorize::names_of(&[&title]),
+                },
+            )
+        }
+        // A risky tool no rule knows (another computer-use step): the
+        // Haiku check decides, from the user's words and its (escaped)
+        // read-back.
+        _ => (Family::Other, crate::authorize::Target::None),
+    };
+    crate::authorize::Action {
+        tool: name.to_string(),
+        family,
+        target,
+        readback: readback.to_string(),
+        command,
+    }
 }
 
 /// [`run`] (or, `confirmed`, [`run_confirmed`]), `open_gui` (which needs
@@ -660,7 +897,7 @@ pub async fn run(pool: &Arc<HostPool>, name: &str, args: &Value) -> Result<Strin
     run_as(pool, name, &without_pins(args), false).await
 }
 
-/// Run a call the user confirmed with "do it" (the gate's held `args`,
+/// Run a risky call the user asked for or said yes to (the gate's held `args`,
 /// pins and all).
 pub async fn run_confirmed(
     pool: &Arc<HostPool>,

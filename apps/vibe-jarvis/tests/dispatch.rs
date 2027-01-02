@@ -1,7 +1,8 @@
 //! Spinning up work on issues against two in-process daemons that both
 //! have the project: the open issues listed, one issue started at once on
 //! the host with room (the one running fewer sessions), an epic as an
-//! Epic coordinator, and a batch read back until "do it". The daemons'
+//! Epic coordinator, a batch the user asked for at once, and one that grew
+//! past what they asked for asked first. The daemons'
 //! issue lists are seeded caches (no GitHub here). Unix only: so is the
 //! daemon.
 #![cfg(unix)]
@@ -50,6 +51,8 @@ fn seed_issues(state: &Path, project_id: &str) {
             issue(20, "Jarvis epic", vec![21, 22], None),
             issue(21, "Jarvis hands", vec![], Some(20)),
             issue(22, "Jarvis ears", vec![], Some(20)),
+            issue(23, "Jarvis voice", vec![], None),
+            issue(24, "Jarvis eyes", vec![], None),
         ],
         fetched_at: 1,
         error: None,
@@ -102,7 +105,7 @@ async fn sessions_on(slot: &vibe_jarvis::hosts::Slot) -> Vec<SessionInfo> {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn issues_listed_started_on_the_host_with_room_and_a_batch_needs_do_it() {
+async fn issues_listed_started_on_the_host_with_room_and_a_batch_only_as_asked() {
     setup_env();
     let tmp = tempfile::tempdir().unwrap();
     let a_state = daemon_with_echo_agent(&tmp.path().join("a"));
@@ -149,7 +152,7 @@ async fn issues_listed_started_on_the_host_with_room_and_a_batch_needs_do_it() {
     )
     .await;
     assert!(!err, "{text}");
-    assert!(text.contains("4 open issue(s) in demo-app:"), "{text}");
+    assert!(text.contains("6 open issue(s) in demo-app:"), "{text}");
     assert!(
         text.contains("- #12 \"Fix the tray icon\" [enhancement]"),
         "{text}"
@@ -200,42 +203,80 @@ async fn issues_listed_started_on_the_host_with_room_and_a_batch_needs_do_it() {
     assert!(text.contains("as asked"), "{text}");
     assert!(text.contains("(an Epic coordinator session)"), "{text}");
 
-    // "Work on the open issues": a batch, read back, "yeah" isn't
-    // enough, "do it" starts them.
+    // "Start sessions for all the open issues": a batch the user asked
+    // for starts at once.
+    let (text, _) = jarvis
+        .ask_heard(&scripted(
+            &jarvis,
+            "start sessions for all the open issues",
+            &format!(
+                "tool {} {}",
+                dispatch::START_ISSUE_WORK,
+                json!({"project": "demo-app", "issues": [21, 22]})
+            ),
+        ))
+        .await;
+    assert!(text.starts_with("start_issue_work said: On "), "{text}");
+    assert!(text.contains("- #21 \"Jarvis hands\": started"), "{text}");
+    assert!(text.contains("- #22 \"Jarvis ears\": started"), "{text}");
+    assert!(
+        action_log(&jarvis).iter().any(|t| t.starts_with(
+            "start_issue_work (risky): authorized by: 'start sessions for all the open issues"
+        )),
+        "{:?}",
+        action_log(&jarvis)
+    );
+
+    // "Start a session for issue 23", and the brain starts 23 and 24: the
+    // scope grew, so the batch is asked, with the host and the issues;
+    // words that aren't a yes start nothing, a yes starts them.
     let before = sessions_on(&b).await.len();
-    let (text, err) = brain_tool(
-        &jarvis,
-        dispatch::START_ISSUE_WORK,
-        json!({"project": "demo-app", "issues": [21, 22]}),
-    )
-    .await;
-    assert!(!err, "{text}");
+    let (text, _) = jarvis
+        .ask_heard(&scripted(
+            &jarvis,
+            "start a session for issue 23",
+            &format!(
+                "tool {} {}",
+                dispatch::START_ISSUE_WORK,
+                json!({"project": "demo-app", "issues": [23, 24]})
+            ),
+        ))
+        .await;
+    let text = text
+        .strip_prefix("start_issue_work said: ")
+        .unwrap_or(&text);
     assert!(text.starts_with("NOT DONE YET"), "{text}");
     assert!(
         text.contains("Start work on 2 issue(s) in demo-app on "),
         "{text}"
     );
     assert!(
-        text.contains("#21 \"Jarvis hands\" (one session), #22 \"Jarvis ears\" (one session)"),
+        text.contains("#23 \"Jarvis voice\" (one session), #24 \"Jarvis eyes\" (one session)"),
         "{text}"
     );
     assert!(text.contains("it starts 2 sessions at once"), "{text}");
+    assert!(
+        text.contains("the user named issue(s) #23, not all of #23, #24"),
+        "{text}"
+    );
     assert_eq!(sessions_on(&b).await.len(), before);
-    let id = confirmation_in(&text);
+    let id = confirmation_in(text);
     let (text, _) = jarvis
-        .ask_heard(&format!(r#"yeah || tool confirm {{"id": "{id}"}}"#))
+        .ask_heard(&format!(
+            r#"hmm what else || tool confirm {{"id": "{id}"}}"#
+        ))
         .await;
     assert!(text.starts_with("confirm said (error): Refused"), "{text}");
     let (text, _) = jarvis
-        .ask_heard(&format!(r#"do it || tool confirm {{"id": "{id}"}}"#))
+        .ask_heard(&format!(r#"yeah || tool confirm {{"id": "{id}"}}"#))
         .await;
     assert!(text.starts_with("confirm said: On "), "{text}");
-    assert!(text.contains("- #21 \"Jarvis hands\": started"), "{text}");
-    assert!(text.contains("- #22 \"Jarvis ears\": started"), "{text}");
+    assert!(text.contains("- #23 \"Jarvis voice\": started"), "{text}");
+    assert!(text.contains("- #24 \"Jarvis eyes\": started"), "{text}");
     let on_b = sessions_on(&b).await;
-    for n in [21, 22] {
+    for n in [21, 22, 23, 24] {
         assert!(on_b.iter().any(|s| s.issues == [n]), "#{n}: {on_b:?}");
     }
-    // The host was pinned at the read-back: nothing went to the PC.
+    // The host was pinned at the question: nothing went to the PC.
     assert!(sessions_on(&a).await.is_empty());
 }

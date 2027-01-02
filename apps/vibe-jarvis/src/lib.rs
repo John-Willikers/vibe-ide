@@ -28,9 +28,10 @@
 //!   done, CI red), one at a time, and "not right now"; [`presence`]:
 //!   is the user there (the hosts' notifications hubs)?
 //! - [`tools`]: the tool registry and the read-only tools; [`actions`]:
-//!   the write tools, behind [`gate`]'s "do it"; [`projects`]: which
+//!   the write tools, behind [`gate`]'s tiers and [`authorize`]'s "did the
+//!   user ask for it?"; [`projects`]: which
 //!   host a project is on; [`plan`]: Plan mode by voice (the current
-//!   Plan thread, its drafts published behind "do it"); [`dispatch`]:
+//!   Plan thread, its drafts published when asked for); [`dispatch`]:
 //!   starting work on issues on the host with room; [`desktop`]: window control on
 //!   Windows (minimize Discord, bring up Vibe IDE); [`computer`]: computer
 //!   use on Windows (screenshots, click, type, keys; the panic stop);
@@ -48,6 +49,7 @@ pub mod actions;
 pub mod agents;
 pub mod announce;
 pub mod app;
+pub mod authorize;
 pub mod autostart;
 pub mod background;
 pub mod brain;

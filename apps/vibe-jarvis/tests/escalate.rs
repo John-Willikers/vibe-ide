@@ -84,6 +84,12 @@ fn escalate(request: &str, tier: &str) -> String {
     )
 }
 
+/// The brain escalating on its own: the user's words ("dig into that")
+/// don't name a tier.
+fn escalate_unasked(j: &Jarvis, request: &str, tier: &str) -> String {
+    scripted(j, "dig into that", &escalate(request, tier))
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_hard_request_becomes_an_opus_job_and_its_gist_is_read_back() {
     setup_env();
@@ -149,9 +155,9 @@ async fn fable_is_offered_and_only_starts_after_a_yes() {
     let (jarvis, _ui) = started(tmp.path()).await;
     let request = "audit the whole codebase";
 
-    // Offered, not run; a different question lets the offer lapse, and a
-    // "yes" after that starts nothing.
-    let a = ask_ok(&jarvis, &escalate(request, "fable")).await;
+    // Jarvis's own idea: offered, not run; a different question lets the
+    // offer lapse, and a "yes" after that starts nothing.
+    let a = ask_ok(&jarvis, &escalate_unasked(&jarvis, request, "fable")).await;
     assert!(a.contains(FABLE_ASK), "{a}");
     let j = job(&jarvis, "j1");
     assert_eq!((j.state, j.awaiting_yes), (JobState::Offered, true));
@@ -164,7 +170,7 @@ async fn fable_is_offered_and_only_starts_after_a_yes() {
     assert_eq!(a, "You asked: yes");
 
     // A no drops it.
-    ask_ok(&jarvis, &escalate(request, "fable")).await;
+    ask_ok(&jarvis, &escalate_unasked(&jarvis, request, "fable")).await;
     let a = ask_ok(&jarvis, "nah").await;
     assert_eq!(a, "Alright, boss, I'll leave it.");
     assert_eq!(job(&jarvis, "j2").state, JobState::Declined);
@@ -173,7 +179,7 @@ async fn fable_is_offered_and_only_starts_after_a_yes() {
     assert!(jobs_run(tmp.path()).is_empty(), "Fable ran without a yes");
 
     // A yes starts it, on Fable.
-    ask_ok(&jarvis, &escalate(request, "fable")).await;
+    ask_ok(&jarvis, &escalate_unasked(&jarvis, request, "fable")).await;
     let a = ask_ok(&jarvis, "Yeah, go for it.").await;
     assert_eq!(a, "Fable it is, boss. I'll tell you when it's done.");
     wait_for("the Fable job done", || {
@@ -194,6 +200,39 @@ async fn fable_is_offered_and_only_starts_after_a_yes() {
     assert_eq!(run.len(), 1);
     assert_eq!(run[0].0, "claude-fable-5-1");
     assert!(brain_models(tmp.path()).iter().all(|m| m == "sonnet"));
+
+    // The user asks for Fable by name: it starts, no "want it?".
+    let a = ask_ok(
+        &jarvis,
+        &scripted(
+            &jarvis,
+            "have Fable look over the whole codebase",
+            &escalate("look over the whole codebase", "fable"),
+        ),
+    )
+    .await;
+    assert!(a.contains(vibe_jarvis::jobs::FABLE_ON), "{a}");
+    assert!(!a.contains(FABLE_ASK), "{a}");
+    assert!(jarvis.jobs.pending().is_none());
+    wait_for("the asked-for Fable job done", || {
+        jarvis
+            .jobs
+            .get("j4")
+            .is_some_and(|j| j.state == JobState::Done)
+    })
+    .await;
+    let log = action_log(&jarvis);
+    assert!(
+        log.iter().any(|t| t.starts_with(
+            "escalate (fable): authorized by: 'have Fable look over the whole codebase"
+        ) && t.ends_with("(rule: \"Fable\" in the user's words)")),
+        "{log:?}"
+    );
+    assert!(
+        log.iter()
+            .any(|t| t.starts_with("escalate (fable): asked: ") && t.ends_with("(offered)")),
+        "{log:?}"
+    );
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -227,20 +266,22 @@ async fn override_phrases_pick_the_tier() {
     assert_eq!(ask_ok(&jarvis, "think hard on it").await, CHEW);
     assert_eq!(job(&jarvis, "j2").request, "how do the two plans compare");
 
-    // "Bring out Fable": offered, not run, until the yes.
+    // "Bring out Fable": the user asked for it, so it starts, no "want
+    // it?".
     let a = ask_ok(&jarvis, "Bring out Fable: audit every session").await;
-    assert_eq!(a, FABLE_ASK);
+    assert_eq!(a, vibe_jarvis::jobs::FABLE_ON);
     let j = job(&jarvis, "j3");
-    assert_eq!((j.state, j.tier.as_str()), (JobState::Offered, "Fable"));
+    assert_eq!(j.tier, "Fable");
+    assert_ne!(j.state, JobState::Offered);
     assert_eq!(j.request, "audit every session");
-    wait_for("the Opus jobs done", || jobs_run(tmp.path()).len() == 2).await;
-    tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+    assert!(jarvis.jobs.pending().is_none());
     assert!(
-        jobs_run(tmp.path())
-            .iter()
-            .all(|r| r.0 == "claude-opus-5-5")
+        action_log(&jarvis).iter().any(|t| t
+            == "escalate (fable): authorized by: 'Bring out Fable: audit every session' (rule: \
+                the user's own \"bring out fable\")"),
+        "{:?}",
+        action_log(&jarvis)
     );
-    ask_ok(&jarvis, "do it").await;
     wait_for("the Fable job done", || {
         jarvis
             .jobs
@@ -248,7 +289,36 @@ async fn override_phrases_pick_the_tier() {
             .is_some_and(|j| j.state == JobState::Done)
     })
     .await;
-    assert_eq!(jobs_run(tmp.path()).last().unwrap().0, "claude-fable-5-1");
+    // (The Opus jobs may still be starting: their order isn't fixed.)
+    wait_for("three jobs run", || jobs_run(tmp.path()).len() == 3).await;
+    let models: Vec<String> = jobs_run(tmp.path()).into_iter().map(|r| r.0).collect();
+    assert_eq!(
+        models.iter().filter(|m| *m == "claude-fable-5-1").count(),
+        1,
+        "{models:?}"
+    );
+    // A question or a "don't" with the phrase: only offered, nothing runs.
+    for (line, id) in [
+        ("should we use fable on the whole codebase audit?", "j4"),
+        ("don't use fable on the whole codebase audit", "j5"),
+    ] {
+        let a = ask_ok(&jarvis, line).await;
+        assert_eq!(a, FABLE_ASK, "{line}");
+        assert_eq!(job(&jarvis, id).state, JobState::Offered, "{line}");
+        assert_eq!(
+            ask_ok(&jarvis, "nah").await,
+            "Alright, boss, I'll leave it."
+        );
+    }
+    tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+    assert_eq!(jobs_run(tmp.path()).len(), 3, "a Fable job ran unasked");
+    assert!(
+        action_log(&jarvis)
+            .iter()
+            .any(|t| t.starts_with("escalate (fable): asked: 'don't use fable")),
+        "{:?}",
+        action_log(&jarvis)
+    );
     // No request at all: asks what.
     let tmp2 = tempfile::tempdir().unwrap();
     let (fresh, _ui) = started(tmp2.path()).await;
@@ -268,7 +338,7 @@ async fn a_failed_fable_job_asks_again_before_each_retry() {
 
     ask_ok(
         &jarvis,
-        &escalate("fail always: migrate the whole project", "fable"),
+        &escalate_unasked(&jarvis, "fail always: migrate the whole project", "fable"),
     )
     .await;
     ask_ok(&jarvis, "yes").await;
@@ -372,8 +442,9 @@ async fn a_failed_job_is_reported_with_why_and_retried_on_a_yes() {
     assert!(job(&jarvis, "j2").error.contains("Overloaded"));
     tokio::time::sleep(std::time::Duration::from_millis(300)).await;
     assert_eq!(jobs_run(tmp.path()).len(), 2, "retried without a yes");
+    // "Try again" answers "want me to try again?" too.
     assert_eq!(
-        ask_ok(&jarvis, "yes please").await,
+        ask_ok(&jarvis, "try again").await,
         format!("Trying again. {CHEW}")
     );
     wait_for("the retry done", || {

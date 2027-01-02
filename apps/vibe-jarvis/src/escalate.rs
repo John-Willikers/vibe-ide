@@ -5,10 +5,11 @@
 //!   the `escalate` tool's description and the system prompt) and picks a
 //!   [`Tier`]; [`score`] is the same rubric as code, for the debug log and
 //!   for anything else that has to weigh requests (the dispatcher idea).
-//! - [`Tier::Opus`] runs at once; [`Tier::Fable`] is only ever offered:
-//!   the app starts it after the user's yes ([`crate::jobs`]).
+//! - [`Tier::Opus`] runs at once; [`Tier::Fable`] starts at once only when
+//!   the user's own words asked for Fable ([`crate::authorize`]); else it
+//!   is offered and the app starts it after their yes ([`crate::jobs`]).
 //! - [`override_of`]: "think hard on this" (Opus) and "bring out Fable"
-//!   (Fable, still offered first) from the user's own words.
+//!   (Fable, started: they asked) from the user's own words.
 
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -181,7 +182,10 @@ pub const OPUS_PHRASES: [&str; 11] = [
     "use opus",
 ];
 
-/// Phrases that offer Fable (still only on a yes), longest first.
+/// Phrases that ask for Fable, longest first: in a plain request ("bring
+/// out Fable on the audit") the job starts; in a question or with a "don't"
+/// ("should we use Fable?", "don't use Fable") it is only offered
+/// ([`crate::authorize::plainly_asks`]).
 pub const FABLE_PHRASES: [&str; 6] = [
     "bring out the fable",
     "bring out fable",
@@ -193,7 +197,8 @@ pub const FABLE_PHRASES: [&str; 6] = [
 
 /// "think hard on this" (Opus) or "bring out Fable" (Fable) in `text`:
 /// which tier and the rest of the request. The Fable phrases win (the
-/// bigger ask), and Fable is still only offered.
+/// bigger ask); whether Fable then starts is the app's call (see
+/// [`FABLE_PHRASES`]).
 pub fn override_of(text: &str) -> Option<Override> {
     // ASCII lower case keeps byte offsets, so the rest comes from `text`.
     let lower = text.to_ascii_lowercase();
@@ -505,8 +510,9 @@ pub fn is_no(text: &str) -> bool {
 pub const DESCRIPTION: &str = concat!(
     "Hand a hard request to a bigger model as a background job, with the same read-only tools. \
      tier \"opus\": the job starts at once; tell the user \"Let me chew on that, boss.\" and stop: \
-     the gist comes back to you when it's done. tier \"fable\": for the biggest jobs only; nothing \
-     runs yet, the user is asked first and the app starts it only on their yes. Give the request \
+     the gist comes back to you when it's done. tier \"fable\": for the biggest jobs only; it starts \
+     at once when the user asked for Fable by name, else nothing runs yet: the user is asked first \
+     and the app starts it only on their yes (the result says which). Give the request \
      in full (the job doesn't see this conversation) and a short reason.\n\n",
     rubric!()
 );

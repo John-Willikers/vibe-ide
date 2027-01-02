@@ -118,9 +118,10 @@ async fn permission_prompts_are_pinned(
     assert!(slot.lock().permissions.contains_key("r3"));
     slot.lock().permissions.clear();
 
-    // A risky message read back, then a permission prompt turns up: the
-    // confirmed answer still goes as the message, the prompt stays.
-    let (text, _) = brain_tool(
+    // A risky message the user didn't ask for (held), then a permission
+    // prompt turns up: the confirmed answer still goes as the message,
+    // the prompt stays.
+    let (text, _) = brain_tool_unasked(
         jarvis,
         actions::ANSWER_PROMPT,
         json!({"session": sid8, "answer": "yes, delete the old fixtures"}),
@@ -334,9 +335,10 @@ async fn start_answer_stop_merge_end_and_discard() {
     let (text, err) = brain_tool(&jarvis, actions::START_SESSION, json!({})).await;
     assert!(err && text.contains("project is required"), "{text}");
 
-    // Risky over the pipe: held, with a read-back; confirm without the
-    // user saying "do it" is refused, and nothing happened.
-    let (text, err) = brain_tool(&jarvis, actions::MERGE, json!({"session": sid8})).await;
+    // Risky, and the user's words ("what's new") didn't ask for it: held,
+    // with a question; confirm without the user's yes is refused, and
+    // nothing happened.
+    let (text, err) = brain_tool_unasked(&jarvis, actions::MERGE, json!({"session": sid8})).await;
     assert!(!err, "{text}");
     assert!(text.starts_with("NOT DONE YET"), "{text}");
     assert!(text.contains("Merge \""), "{text}");
@@ -347,7 +349,7 @@ async fn start_answer_stop_merge_end_and_discard() {
     let (text, err) = brain_tool(&jarvis, actions::CONFIRM, json!({"id": "c9"})).await;
     assert!(err && text.contains("No confirmation"), "{text}");
     // A risky prompt is held too.
-    let (text, _) = brain_tool(
+    let (text, _) = brain_tool_unasked(
         &jarvis,
         actions::START_SESSION,
         json!({"project": "demo-app", "prompt": "rm -rf the build folder"}),
@@ -367,13 +369,20 @@ async fn start_answer_stop_merge_end_and_discard() {
     for want in [
         "start_session (everyday): running",
         "answer_prompt (everyday): running",
-        "merge (risky): held for \"do it\" (c1)",
         "confirm c1: refused",
-        "start_session (risky): held for \"do it\" (c2)",
     ] {
         assert!(
             actions_logged.iter().any(|t| t == want),
             "{want}: {actions_logged:?}"
+        );
+    }
+    // Why each was asked.
+    for (tool, id) in [("merge", "c1"), ("start_session", "c2")] {
+        assert!(
+            actions_logged.iter().any(|t| t.starts_with(&format!(
+                "{tool} (risky): asked: the user's words (\"what's new"
+            )) && t.ends_with(&format!("don't ask for it ({id})"))),
+            "{tool}: {actions_logged:?}"
         );
     }
 

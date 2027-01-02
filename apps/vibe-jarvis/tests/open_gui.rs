@@ -105,8 +105,8 @@ async fn open_gui_starts_the_gui_or_switches_the_running_one() {
     tokio::time::sleep(Duration::from_millis(200)).await;
     assert!(!args_file.exists(), "a second GUI was started");
 
-    // A risky first prompt waits for "do it" here too.
-    let (text, _) = brain_tool(
+    // A risky first prompt the user didn't ask for is asked here too.
+    let (text, _) = brain_tool_unasked(
         &jarvis,
         actions::OPEN_GUI,
         json!({"project": "demo-app", "start_session": true, "prompt": "git push --force"}),
