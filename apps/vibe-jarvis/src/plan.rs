@@ -4,8 +4,8 @@
 //! `DecideSpike`; no protocol change). The user's follow-ups go to the
 //! current thread ([`PlanDesk`], in the brain's context) without naming
 //! it, and the planner's answer comes back as the tool's result for the
-//! brain to brief. Publishing drafts makes GitHub issues: risky, behind
-//! "do it" ([`crate::gate`]); the rest is everyday.
+//! brain to brief. Publishing drafts makes GitHub issues: risky: it runs
+//! when the user asked for it, else after their yes ([`crate::gate`]); the rest is everyday.
 
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -191,8 +191,8 @@ pub fn specs() -> Vec<ToolSpec> {
         ToolSpec {
             name: PUBLISH_DRAFTS,
             description: "Turn a Plan thread's drafts into GitHub issues (new ones created, changed \
-                          published ones pushed). Risky (outward-facing): it returns a read-back and \
-                          needs the user's \"do it\" (see confirm).",
+                          published ones pushed). Risky (outward-facing): runs when the user asked for it, else held \
+                          for their yes (see confirm).",
             schema: json!({
                 "type": "object",
                 "properties": {

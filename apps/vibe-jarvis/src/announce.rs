@@ -962,6 +962,11 @@ impl crate::app::Jarvis {
 
     /// Say `item`, and listen for "not right now" after it.
     fn say_item(&self, item: &Item) {
+        // What he brought up is what "yeah, allow it" is about.
+        if let Some(sid) = &item.session_id {
+            self.gate
+                .spoke_up(&crate::authorize::session_key(&item.host, sid));
+        }
         if let Some(job) = &item.job {
             self.jobs.ask_again(job);
         }

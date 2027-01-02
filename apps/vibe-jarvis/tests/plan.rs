@@ -1,8 +1,8 @@
 //! Plan mode by voice against an in-process daemon (its Plan threads run
 //! the fake chat agent): "let's plan out X" starts a thread and brings
 //! the planner's answer back, follow-ups go to the current thread without
-//! naming it, the drafts are read back, and publishing them needs "do
-//! it". Unix only: so is the daemon.
+//! naming it, the drafts are read back, and publishing them runs when the
+//! user asks for it, and is asked first when it was the brain's idea. Unix only: so is the daemon.
 #![cfg(unix)]
 
 mod common;
@@ -35,7 +35,7 @@ fn draft(title: &str) -> IssueDraft {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn plan_out_loud_follow_ups_drafts_and_do_it_to_publish() {
+async fn plan_out_loud_follow_ups_drafts_and_publishing() {
     setup_env();
     let tmp = tempfile::tempdir().unwrap();
     let state = daemon_with_echo_agent(&tmp.path().join("srv"));
@@ -120,9 +120,10 @@ async fn plan_out_loud_follow_ups_drafts_and_do_it_to_publish() {
     assert!(text.contains("[current]"), "{text}");
     assert!(text.contains("demo-app's idea inbox is empty."), "{text}");
 
-    // "Make them issues": read back, "yeah" isn't enough, "do it" runs
-    // it (this project has no GitHub remote, so the publish says why).
-    let (text, err) = brain_tool(&jarvis, plan::PUBLISH_DRAFTS, json!({})).await;
+    // The brain wants to publish on its own: asked, words that aren't a
+    // yes do nothing, a yes runs it (this project has no GitHub remote,
+    // so the publish says why).
+    let (text, err) = brain_tool_unasked(&jarvis, plan::PUBLISH_DRAFTS, json!({})).await;
     assert!(!err, "{text}");
     assert!(text.starts_with("NOT DONE YET"), "{text}");
     assert!(
@@ -135,17 +136,33 @@ async fn plan_out_loud_follow_ups_drafts_and_do_it_to_publish() {
     );
     let id = confirmation_in(&text);
     let (text, _) = jarvis
-        .ask_heard(&format!(r#"yeah || tool confirm {{"id": "{id}"}}"#))
+        .ask_heard(&format!(
+            r#"hmm let me think || tool confirm {{"id": "{id}"}}"#
+        ))
         .await;
     assert!(
-        text.starts_with("confirm said (error): Refused") && text.contains("not \"do it\""),
+        text.starts_with("confirm said (error): Refused") && text.contains("not a yes"),
         "{text}"
     );
     let (text, _) = jarvis
-        .ask_heard(&format!(r#"do it || tool confirm {{"id": "{id}"}}"#))
+        .ask_heard(&format!(
+            r#"yeah go ahead || tool confirm {{"id": "{id}"}}"#
+        ))
         .await;
     assert!(
         text.starts_with("confirm said (error): The publish failed:"),
+        "{text}"
+    );
+    // "Publish those drafts": the user asked, it runs at once.
+    let (text, _) = jarvis
+        .ask_heard(&scripted(
+            &jarvis,
+            "publish those drafts",
+            &format!("tool {} {{}}", plan::PUBLISH_DRAFTS),
+        ))
+        .await;
+    assert!(
+        text.starts_with("publish_drafts said (error): The publish failed:"),
         "{text}"
     );
     let logged: Vec<String> = jarvis
@@ -159,11 +176,23 @@ async fn plan_out_loud_follow_ups_drafts_and_do_it_to_publish() {
     for want in [
         "start_plan (everyday): running",
         "plan_say (everyday): running",
-        &format!("publish_drafts (risky): held for \"do it\" ({id})"),
-        &format!("publish_drafts (risky): confirmed with \"do it\" ({id})"),
+        &format!("publish_drafts (risky): confirmed with a yes ({id})"),
     ] {
         assert!(logged.iter().any(|t| t == want), "{want}: {logged:?}");
     }
+    assert!(
+        logged
+            .iter()
+            .any(|t| t.starts_with("publish_drafts (risky): asked: ")
+                && t.ends_with(&format!("({id})"))),
+        "{logged:?}"
+    );
+    assert!(
+        logged.iter().any(|t| t
+            .starts_with("publish_drafts (risky): authorized by: 'publish those drafts")
+            && t.ends_with("(rule: \"publish\" and the plan being discussed)")),
+        "{logged:?}"
+    );
 
     // A second thread from an inbox idea; then "we're done planning".
     let r = slot

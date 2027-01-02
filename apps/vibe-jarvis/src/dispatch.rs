@@ -5,7 +5,8 @@
 //! an Epic coordinator for an epic) on the host with the most room
 //! ([`pick_host`], the one place the rule lives, next to
 //! [`crate::escalate::score`]'s rubric). One session is everyday; several
-//! at once (a batch) is read back and needs "do it".
+//! at once (a batch) runs when the user asked for
+//! it in so many words, and is held for their yes otherwise.
 
 use std::sync::Arc;
 use std::time::Duration;
@@ -184,7 +185,7 @@ pub fn specs() -> Vec<ToolSpec> {
                           children. Leave the host out: the one with the most room (CPU, memory, \
                           sessions running) among those that have the project is picked, and the \
                           result says which and why: tell the user. One issue starts at once; several \
-                          at once are risky (read back, \"do it\", see confirm).",
+                          at once are risky: they run when the user asked for them (\"start all the open issues\"), else held for their yes (see confirm).",
             schema: json!({
                 "type": "object",
                 "properties": {
