@@ -259,6 +259,16 @@ pub fn yes_or_no(answer: &str) -> Option<bool> {
     }
 }
 
+/// [`classify`] with the app's state: a computer-use step is weighed with
+/// the text typed and not yet sent ([`crate::computer::classify_with`]:
+/// an Enter or a click then may send it, whatever the intent says).
+pub fn classify_in(hands: &Hands<'_>, name: &str, args: &Value) -> (Tier, Option<String>) {
+    if crate::computer::is_input(name) {
+        return crate::computer::classify_with(name, args, &hands.computer.typed());
+    }
+    classify(hands.pool, name, args)
+}
+
 /// How risky write tool `name(args)` is, and why when risky.
 pub fn classify(pool: &HostPool, name: &str, args: &Value) -> (Tier, Option<String>) {
     let risky = |why: &str| (Tier::Risky, Some(why.to_string()));
@@ -428,9 +438,7 @@ pub async fn call(
     name: &str,
     args: &Value,
 ) -> Result<String, String> {
-    let Hands {
-        pool, gate, hub, ..
-    } = *hands;
+    let Hands { gate, hub, .. } = *hands;
     // Only in a turn the user started (their words in front of the
     // brain): not while it reads a job's result, not from another client.
     if !user_turn {
@@ -470,7 +478,7 @@ pub async fn call(
     // The pins are the gate's, set by `prepare` on what was read back:
     // from Claude they'd aim a plain yes past the risky re-check.
     let args = &without_pins(args);
-    let (tier, why) = classify(pool, name, args);
+    let (tier, why) = classify_in(hands, name, args);
     if tier == Tier::Risky {
         let why = why.unwrap_or_default();
         let (exact, readback) = prepare(hands, name, args, &why).await?;
@@ -680,23 +688,27 @@ pub fn action_of(
         // Computer use sending a message: the text that goes (all of it,
         // what's typed and not sent yet) and who it goes to.
         n if crate::computer::is_input(n)
-            && crate::computer::classify(n, exact).1.as_deref() == Some(crate::computer::SENDS) =>
+            && crate::computer::classify_with(n, exact, &hands.computer.typed())
+                .1
+                .as_deref()
+                == Some(crate::computer::SENDS) =>
         {
             let mut text = hands.computer.typed();
             if n == crate::computer::TYPE_TEXT {
                 text.push_str(arg(exact, "text").unwrap_or_default());
             }
-            let on = hands
-                .computer
-                .last_shot()
-                .map(|s| s.what)
-                .unwrap_or_default();
-            let intent = arg(exact, "intent").unwrap_or_default();
+            // Who gets it, from the app's own state only: the title of the
+            // window the screenshot was of (never the brain's intent). A
+            // whole-screen or monitor shot names nobody.
+            let title = match hands.computer.last_shot().map(|s| s.area) {
+                Some(crate::computer::Area::Window { title, .. }) => title,
+                _ => String::new(),
+            };
             (
                 Family::Send,
                 Target::Message {
                     text,
-                    to: crate::authorize::names_of(&[intent, &on]),
+                    to: crate::authorize::names_of(&[&title]),
                 },
             )
         }

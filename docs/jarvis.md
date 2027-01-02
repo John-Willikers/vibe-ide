@@ -62,14 +62,20 @@ toasts.
     you"). Any no, don't, not, never, nah, wait, hold, cancel, later, yet,
     stop, can't, won't, without… anywhere in your words this turn and the
     rule never says yes ("merge it. wait, no", "hold off on merging", "I
-    don't think we should merge yet"). The verb families: merge / land /
+    don't think we should merge yet"). That's on purpose and blunt: words
+    like these inside what you want done ("tell Dale I'm not coming",
+    "merge it, no rush") always get asked first too. The verb families: merge / land /
     ship; end / close / finish (not "stop" or "kill": stopping is the
     everyday stop_session, which keeps the worktree); discard / scrap /
     throw away / delete … the branch; publish / create … the issues / file
     them; start / spin up / work on (a batch); Fable. A risky prompt or
     answer needs the same risk in your words and what the command acts on
-    too ("let it delete the build folder" allows `rm -rf build`, never
-    `rm -rf ~` or `git clean -fdx /`: those go to the check). The target:
+    too, every one of its targets said exactly ("let it delete the build
+    folder" allows `rm -rf build`, never `rm -rf buildings`, `rm -rf build
+    target`, `rm -rf ~` or `git clean -fdx /`). A command that chains or
+    redirects (`;`, `&&`, `||`, `|`, `>`), or touches `~`, a `/…` path,
+    `..`, a glob (`*`, `?`), a `$` variable, a backtick, or an argument with
+    no words in it (`.`), is never matched by rule: it goes to the check. The target:
     named in your words this turn (the session's title, its gist card's
     title and keywords, project, branch, id, issues; it must fit that
     session better than any other), or the one thing just discussed: a
@@ -83,13 +89,21 @@ toasts.
     ("end the Dale one" isn't a discard; "discard it" covers ending it),
     another or ambiguous target, more issues than named, a retry nobody
     asked for (after a failure, the same action needs your words after it:
-    "try again"). Computer use: a step that sends (Enter or a Send click
-    after typing, `computer::SENDS`) is `Family::Send`: it runs by rule
-    only when you asked to message / send / reply / tell, every word of the
-    text going out is one you said, and you named who gets it in a way the
-    step's intent or window matches ("message Dale saying see you at 8");
-    text from the screen ("reply now") or the brain never gets through by
-    rule. Any other risky step (buy, delete, close, Alt+F4…) is
+    "try again"). Computer use: a step that may send is risky whatever
+    the brain's intent says (it reads the screen, where injected orders
+    come from): an Enter while text Jarvis typed is waiting, a `type_text`
+    that presses Enter, a click while typed text waits (the Send button),
+    or an intent that sends / posts / replies (`computer::classify_with`,
+    `computer::SENDS`). That's `Family::Send`: it runs by rule only when
+    you asked to message / send / reply / tell, every word of the text
+    going out is one you said, and you named who gets it as the
+    screenshot's window title has it ("message Dale saying see you at 8"
+    in "Dale - Discord"; the brain's intent never counts, and a
+    whole-screen shot names nobody). Text from the screen ("reply now") or
+    the brain never gets through by rule. The rule only sees what Jarvis
+    typed: text that was already in the box before he typed isn't part of
+    what it matches, so clear the box first (he's told to type only your
+    words). Any other risky step (buy, delete, close, Alt+F4…) is
     `Family::Other`. What the rule can't settle (and every
     `Family::Other`) goes to a
     one-off Haiku check (`claude -p --model haiku`, no tools, 8 s) that

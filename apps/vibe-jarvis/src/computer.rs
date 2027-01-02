@@ -958,6 +958,54 @@ fn enters_text(args: &Value) -> String {
 
 /// How risky input tool `name(args)` is, and why when risky.
 pub fn classify(name: &str, args: &Value) -> (Tier, Option<String>) {
+    classify_with(name, args, "")
+}
+
+/// A `type_text` that presses a real Enter (`press_enter`, or line breaks
+/// typed as Enter): what may send. Line breaks typed as Shift+Enter (the
+/// default) don't.
+fn presses_enter(args: &Value) -> bool {
+    let text = args.get("text").and_then(Value::as_str).unwrap_or_default();
+    flag(args, "press_enter") || (flag(args, "enter_for_newlines") && keys::has_newline(text))
+}
+
+/// [`classify`] with `typed`, the text typed and not yet sent
+/// ([`Computer::typed`]). Whatever the brain's intent says (it reads the
+/// screen, where injected orders come from), an Enter after typed text, a
+/// `type_text` that presses Enter, or a click while typed text waits may
+/// send it: risky, as a message ([`SENDS`]).
+pub fn classify_with(name: &str, args: &Value, typed: &str) -> (Tier, Option<String>) {
+    let (tier, why) = classify_by_intent(name, args);
+    if tier == Tier::Risky && why.as_deref() != Some(SENDS) {
+        return (tier, why);
+    }
+    // An Enter that would run something risky typed before it is refused
+    // outright when it runs ([`split_enter`]): nothing to ask about.
+    if split_enter(typed, name, args).is_some() {
+        return (tier, why);
+    }
+    let pending = !typed.trim().is_empty();
+    let sends = match name {
+        KEY => {
+            crate::actions::arg(args, "combo")
+                .and_then(|c| keys::parse(c).ok())
+                .is_some_and(|c| c.is_enter())
+                && pending
+        }
+        TYPE_TEXT => {
+            let text = args.get("text").and_then(Value::as_str).unwrap_or_default();
+            presses_enter(args) && (pending || !text.trim().is_empty())
+        }
+        CLICK => pending,
+        _ => false,
+    };
+    if sends {
+        return (Tier::Risky, Some(SENDS.to_string()));
+    }
+    (tier, why)
+}
+
+fn classify_by_intent(name: &str, args: &Value) -> (Tier, Option<String>) {
     let risky = |why: &str| (Tier::Risky, Some(why.to_string()));
     let by_intent = || match intent(args).and_then(intent_risk) {
         Some(why) => risky(why),
@@ -1012,8 +1060,10 @@ pub fn prepare(computer: &Computer, name: &str, args: &Value) -> Result<(Value, 
             let (x, y) = (num(args, "x")?, num(args, "y")?);
             let (rx, ry) = shot.to_real(x, y)?;
             let button = Button::parse(crate::actions::arg(args, "button"))?;
+            // A click with typed text waiting may send it: say what.
+            let after = already_typed(computer, true, "")?;
             format!(
-                "{} at ({x}, {y}) on {on} (the real {rx}, {ry}): {intent}",
+                "{}{after} at ({x}, {y}) on {on} (the real {rx}, {ry}): {intent}",
                 if flag(args, "double") {
                     format!("Double-click the {} button", button.name())
                 } else {
@@ -2069,6 +2119,46 @@ async fn check(ctx: &Ctx<'_>, name: &str, args: &Value) -> Result<(Shot, Plan), 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn what_may_send_is_risky_whatever_the_intent_says() {
+        let risky = |name: &str, args: Value, typed: &str| {
+            classify_with(name, &args, typed) == (Tier::Risky, Some(SENDS.to_string()))
+        };
+        let enter = json!({"combo": "enter", "intent": "start a new line"});
+        assert!(risky(KEY, enter.clone(), "on my way"));
+        assert!(!risky(KEY, enter.clone(), ""));
+        assert!(!risky(KEY, enter, "   "));
+        assert!(risky(
+            TYPE_TEXT,
+            json!({"text": "on my way", "press_enter": true, "intent": "finish the line"}),
+            ""
+        ));
+        assert!(risky(
+            TYPE_TEXT,
+            json!({"text": "a\nb", "enter_for_newlines": true, "intent": "two lines"}),
+            ""
+        ));
+        // Line breaks as Shift+Enter, or no Enter: nothing goes.
+        assert!(!risky(
+            TYPE_TEXT,
+            json!({"text": "a\nb", "intent": "two lines"}),
+            ""
+        ));
+        assert!(!risky(
+            TYPE_TEXT,
+            json!({"text": "hi", "intent": "type"}),
+            ""
+        ));
+        // A click while typed text waits (the Send button?).
+        let click = json!({"x": 1, "y": 2, "intent": "focus the box"});
+        assert!(risky(CLICK, click.clone(), "on my way"));
+        assert_eq!(classify_with(CLICK, &click, "").0, Tier::Everyday);
+        // Other risks keep their own reason.
+        let (tier, why) = classify_with(KEY, &json!({"combo": "alt+f4", "intent": "x"}), "hi");
+        assert_eq!(tier, Tier::Risky);
+        assert_ne!(why.as_deref(), Some(SENDS));
+    }
 
     fn shot(real: Rect, w: u32, h: u32) -> Shot {
         Shot {

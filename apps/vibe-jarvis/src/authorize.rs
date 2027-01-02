@@ -504,12 +504,45 @@ const COMMAND_WORDS: [&str; 44] = [
 ];
 
 /// What a risky command acts on: its words that aren't [`COMMAND_WORDS`]
-/// ("rm -rf build" → "build"; "rm -rf ~" → nothing).
-fn command_targets(command: &str) -> Vec<String> {
-    name_words(command)
-        .into_iter()
-        .filter(|w| !COMMAND_WORDS.contains(&w.as_str()))
-        .collect()
+/// ("rm -rf build" → "build"), or why that can't be told from words
+/// (`Err`): a chain or redirect (`;`, `&&`, `||`, `|`, `>`), a home,
+/// root, parent, glob or variable path (`~`, a leading `/`, `..`, `*`,
+/// `?`, `$`, a backtick), or an argument with no words in it (`.`).
+fn command_targets(command: &str) -> Result<Vec<String>, String> {
+    for chain in [";", "&&", "||", "|", ">"] {
+        if command.contains(chain) {
+            return Err(format!("it chains or redirects (\"{chain}\")"));
+        }
+    }
+    let mut out: Vec<String> = Vec::new();
+    for token in command.split_whitespace() {
+        let bare = token.trim_matches(|c: char| matches!(c, '"' | '\'' | ',' | ':'));
+        if bare.starts_with('-') {
+            continue;
+        }
+        if bare.starts_with('/')
+            || ["~", "..", "*", "?", "$", "`"]
+                .iter()
+                .any(|c| bare.contains(c))
+        {
+            return Err(format!("it touches {bare:?}"));
+        }
+        let words = name_words(bare);
+        if words.is_empty() {
+            // Plain words ("the", "it") are just English; anything else
+            // with no words in it (".", "8") can't be matched.
+            if bare.chars().all(char::is_alphabetic) {
+                continue;
+            }
+            return Err(format!("it touches {bare:?}"));
+        }
+        for w in words {
+            if !COMMAND_WORDS.contains(&w.as_str()) && !out.contains(&w) {
+                out.push(w);
+            }
+        }
+    }
+    Ok(out)
 }
 
 /// The words of `text` that can name a target: [`crate::gists::words`]
@@ -650,11 +683,23 @@ pub fn rule(said: &Said, action: &Action, sessions: &[(String, Vec<String>)]) ->
     // `rm -rf ~`. What the command acts on has to be in their words too;
     // else the check compares them.
     if let Family::Risk(_) = action.family {
-        let targets = command_targets(&action.command);
-        if targets.is_empty() || score(&said_names, &targets) < targets.len() {
-            return Rule::Unsure(format!(
-                "the user asked to {verb_text}, but not for what this command touches"
-            ));
+        // Every target said, exactly ("build" doesn't cover "buildings").
+        match command_targets(&action.command) {
+            Err(why) => {
+                return Rule::Unsure(format!(
+                    "the user asked to {verb_text}, but the command can't be matched to their \
+                     words: {why}"
+                ));
+            }
+            Ok(targets)
+                if targets.is_empty()
+                    || !targets.iter().all(|t| said_names.iter().any(|w| w == t)) =>
+            {
+                return Rule::Unsure(format!(
+                    "the user asked to {verb_text}, but not for what this command touches"
+                ));
+            }
+            Ok(_) => {}
         }
     }
     match &action.target {
@@ -1258,19 +1303,21 @@ mod tests {
 
     #[test]
     fn a_message_needs_its_words_and_its_recipient_from_the_user() {
-        let send = |text: &str, to: &str| {
+        // `to` is the screenshot's window title (app state), never the
+        // brain's intent; the read-back may say anything.
+        let send = |text: &str, window: &str| {
             action(
                 "key",
                 Family::Send,
                 Target::Message {
                     text: text.into(),
-                    to: names_of(&[to]),
+                    to: names_of(&[window]),
                 },
-                &format!("Press enter after the already-typed {text:?}: {to}"),
+                &format!("Press enter after the already-typed {text:?}: send the message to Dale"),
             )
         };
         let r = |line: &str, a: &Action| rule(&said(&[line]), a, &[]);
-        let dale = "send the message to Dale on the window \"Dale - Discord\"";
+        let dale = "Dale - Discord";
         assert!(yes(&r(
             "message Dale saying see you at 8",
             &send("see you at 8", dale)
@@ -1287,11 +1334,14 @@ mod tests {
                 dale,
             ),
             ("message Dale saying see you at 8", "", dale),
+            // The intent (in the read-back) says Dale, the window is Bob's.
             (
                 "message Dale saying see you at 8",
                 "see you at 8",
-                "send the message to Bob",
+                "Bob - Discord",
             ),
+            // A whole-screen shot names nobody.
+            ("message Dale saying see you at 8", "see you at 8", ""),
             ("check discord", "on my way", dale),
         ] {
             let got = r(line, &send(text, to));
@@ -1337,10 +1387,33 @@ mod tests {
         s.subjects = vec!["s:tray".into()];
         assert!(yes(&rule(&s, &a, &all)));
         // ...but not for another command that deletes files.
-        for other in ["rm -rf ~", "git clean -fdx /", "rm -rf build target"] {
+        for other in [
+            "rm -rf ~",
+            "git clean -fdx /",
+            "rm -rf build target",
+            "rm -rf build ~",
+            "rm -rf build/../..",
+            "rm -rf build*",
+            "rm -rf build && rm -rf ~",
+            "rm -rf build; rm -rf ~",
+            "rm -rf build | tee",
+            "rm -rf build > log",
+            "rm -rf $HOME/build",
+            "rm -rf `pwd`/build",
+            "rm -rf build?",
+            "rm -rf /build",
+            "rm -rf buildings",
+            "rm -rf build .",
+        ] {
             let r = rule(&s, &prompt(other), &all);
             assert!(matches!(r, Rule::Unsure(_)), "{other}: {r:?}");
         }
+        // Counting words that hit isn't covering every target.
+        let mut twice = said(&["delete the build folder", "yeah, the build"]);
+        twice.subjects = vec!["s:tray".into()];
+        let r = rule(&twice, &prompt("rm -rf build target"), &all);
+        assert!(matches!(r, Rule::Unsure(_)), "{r:?}");
+        assert!(yes(&rule(&twice, &prompt("rm -rf build/"), &all)));
         s.subjects = vec!["s:dale".into()];
         assert!(!yes(&rule(&s, &a, &all)));
         let s = said(&["tell the tray one it can delete the build folder"]);
