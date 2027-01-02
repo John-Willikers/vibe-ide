@@ -563,10 +563,26 @@ async fn host_load(pool: &Arc<HostPool>, host: Option<&str>) -> Result<String, S
             return Err(format!("Which host? Connected: {}.", names.join(", ")));
         }
     };
+    let Some(s) = sample(&slot, LOAD_WAIT).await? else {
+        return Err(format!(
+            "{} sent no load sample within {}s.",
+            slot.label(),
+            LOAD_WAIT.as_secs()
+        ));
+    };
+    Ok(load_text(&slot.label(), &s))
+}
+
+/// One fresh system sample of `slot` (it's asked to watch for a moment),
+/// or `None` when none came within `wait`.
+pub async fn sample(
+    slot: &Slot,
+    wait: Duration,
+) -> Result<Option<vibe_proto::SystemStats>, String> {
     let mut stats = slot.stats();
     stats.borrow_and_update();
     slot.request(ClientMsg::WatchSystem { on: true }).await?;
-    let got = tokio::time::timeout(LOAD_WAIT, async {
+    let got = tokio::time::timeout(wait, async {
         loop {
             if stats.changed().await.is_err() {
                 return None;
@@ -578,17 +594,10 @@ async fn host_load(pool: &Arc<HostPool>, host: Option<&str>) -> Result<String, S
     })
     .await;
     let _ = slot.request(ClientMsg::WatchSystem { on: false }).await;
-    let Ok(Some(s)) = got else {
-        return Err(format!(
-            "{} sent no load sample within {}s.",
-            slot.label(),
-            LOAD_WAIT.as_secs()
-        ));
-    };
-    Ok(load_text(&slot.label(), &s))
+    Ok(got.ok().flatten())
 }
 
-fn pct(bp: u32) -> String {
+pub fn pct(bp: u32) -> String {
     format!("{:.0}%", f64::from(bp) / 100.0)
 }
 
@@ -676,6 +685,7 @@ mod tests {
                 crate::agents::READ_AGENT,
                 crate::plan::LIST_PLANS,
                 crate::plan::READ_PLAN,
+                crate::dispatch::LIST_ISSUES,
             ]
         );
         // Jobs get every read-only tool but escalate (no write tools).

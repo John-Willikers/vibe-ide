@@ -87,6 +87,21 @@ toasts.
   titles ("Create 2 GitHub issue(s) in vibe-ide from the plan …") and run
   only on "do it". Only the write tools change the current thread (a
   job's `read_plan` doesn't).
+- Spinning up work (`src/dispatch.rs`): `list_issues` is the Issues
+  tab's list (`ListIssues`: epics and their children, blockers, issues
+  that already have a session); `start_issue_work` is its "session from
+  issue" (`StartIssueSession`, chat view: the issue linked, an epic as an
+  Epic coordinator unless another mode is asked). The host is picked by
+  room, in one place (`dispatch::pick_host`, unit-tested): among the
+  connected hosts that have the project, one that isn't busy (CPU under
+  85%, memory under 90%, fewer than 6 sessions running) over one that is,
+  then the lowest load (40% CPU, 30% memory, 30% sessions running; no
+  sample counts as half), then the fewest sessions. The result says
+  which and why ("the server has room (CPU 12%, …); the PC is busy (CPU
+  92%, …)") for him to say in a few words. One issue starts at once; several
+  at once (or an epic's per-child sessions) is a batch: read back with the
+  host and the issues, and started only on "do it" (the host is pinned at
+  the read-back).
 - Escalation (#212): Sonnet scores each request by the rubric in
   `src/escalate.rs` (`escalate::RUBRIC`; `escalate::score` is the same
   rubric as code) and hands hard ones to `escalate`. Opus
@@ -293,7 +308,10 @@ toasts.
   "Which host?", launch-or-switch; `tests/plan.rs`: a Plan thread
   started out loud with the planner's answer back, a spoken follow-up to
   the current thread, drafts read back, publish held until "do it",
-  an inbox idea planned, stop_planning, a slow planner.
+  an inbox idea planned, stop_planning, a slow planner;
+  `tests/dispatch.rs`: two daemons with the project, seeded issue caches:
+  the list, one issue on the host with fewer sessions, an epic, a batch
+  held until "do it".
 - `cargo test -p vibe-gui --no-default-features --lib cli`: `--project` and
   friends, parsing back what Jarvis builds.
 - `scripts/jarvis-shot.sh`: the GUI's panel under Xvfb.
@@ -497,3 +515,16 @@ Jarvis" on the last page, or start "Vibe Jarvis" from the Start menu).
     Plan tab shows them published.
 45. "We're done planning", then "what's running?": an ordinary answer
     (nothing goes to the planner).
+
+### Spinning up work
+
+46. "Hey Jarvis, what's open on vibe-ide?": he sums up the Issues tab.
+47. "Start #N on vibe-ide": he starts it at once and says where and why
+    ("on the server: it's got room"). The GUI's Issues tab shows the
+    session on it.
+48. With a game running on the PC and a project on both the PC and the
+    server: "work on #N there" without naming a host goes to the server,
+    and he says the PC's busy.
+49. "Start the Jarvis epic": one Epic session (the coordinator) starts.
+50. "Work on the open issues on vibe-ide": he reads back the issues and
+    the host and waits; "do it" starts them.
