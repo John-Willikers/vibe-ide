@@ -63,8 +63,27 @@ pub enum HostSource {
 
 /// How often the saved hosts are re-read.
 pub const RELOAD_EVERY: Duration = Duration::from_secs(30);
-/// How long one request to a host may take.
+/// How long one request to a host may take (see [`request_timeout`]).
 pub const REQUEST_TIMEOUT: Duration = Duration::from_secs(20);
+
+/// Milliseconds set by [`set_request_timeout`]; 0: [`REQUEST_TIMEOUT`].
+static REQUEST_TIMEOUT_MS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// How long one request to a host may take: [`REQUEST_TIMEOUT`], unless
+/// [`set_request_timeout`] changed it.
+pub fn request_timeout() -> Duration {
+    match REQUEST_TIMEOUT_MS.load(std::sync::atomic::Ordering::Relaxed) {
+        0 => REQUEST_TIMEOUT,
+        ms => Duration::from_millis(ms),
+    }
+}
+
+/// Change [`request_timeout`] for this process (tests: a whole suite on a
+/// loaded machine can take longer than 20 s to create a project).
+pub fn set_request_timeout(d: Duration) {
+    let ms = u64::try_from(d.as_millis()).unwrap_or(u64::MAX).max(1);
+    REQUEST_TIMEOUT_MS.store(ms, std::sync::atomic::Ordering::Relaxed);
+}
 /// How often a connected host's projects and sessions are listed again.
 pub const REFRESH_EVERY: Duration = Duration::from_secs(60);
 /// Least time between two project lists asked for because a session
@@ -147,19 +166,20 @@ impl Slot {
         self.lock().client.clone()
     }
 
-    /// Send `msg` and wait for the reply (within [`REQUEST_TIMEOUT`]).
+    /// Send `msg` and wait for the reply (within [`request_timeout`]).
     pub async fn request(&self, msg: ClientMsg) -> Result<ServerMsg, String> {
         let Some(client) = self.client() else {
             return Err(format!("{} isn't connected", self.spec.label));
         };
-        match tokio::time::timeout(REQUEST_TIMEOUT, client.request(msg)).await {
+        let limit = request_timeout();
+        match tokio::time::timeout(limit, client.request(msg)).await {
             Ok(Ok(ServerMsg::Error { message, .. })) => Err(message),
             Ok(Ok(reply)) => Ok(reply),
             Ok(Err(e)) => Err(vibe_client::error_text(&e)),
             Err(_) => Err(format!(
                 "{} didn't answer within {}s",
                 self.spec.label,
-                REQUEST_TIMEOUT.as_secs()
+                limit.as_secs()
             )),
         }
     }
@@ -611,6 +631,13 @@ fn capitalize(s: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_request_timeout_can_be_raised() {
+        assert_eq!(super::REQUEST_TIMEOUT, Duration::from_secs(20));
+        super::set_request_timeout(Duration::from_secs(60));
+        assert_eq!(super::request_timeout(), Duration::from_secs(60));
+    }
 
     #[test]
     fn backoff_doubles_up_to_the_cap() {

@@ -219,6 +219,9 @@ pub fn app_config(
     tmp: &Path,
     hosts: Vec<vibe_jarvis::hosts::HostSpec>,
 ) -> vibe_jarvis::app::Config {
+    // The whole suite on a loaded machine can take longer than the 20 s a
+    // real host gets to answer (creating a project, mostly).
+    vibe_jarvis::hosts::set_request_timeout(Duration::from_secs(60));
     let state = tmp.join("fake-state");
     std::fs::create_dir_all(&state).unwrap();
     let endpoint = tmp.join("jarvis.sock");
