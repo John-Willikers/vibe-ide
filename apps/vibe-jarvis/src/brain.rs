@@ -195,7 +195,10 @@ impl BrainConfig {
     /// the lean ones, with the reply's text as it's written (partial
     /// messages: the spoken part is said while the rest comes).
     pub fn args(&self) -> Vec<String> {
-        let mut extra = vec!["--include-partial-messages".to_string()];
+        let mut extra = vec![
+            "--include-partial-messages".to_string(),
+            "--replay-user-messages".to_string(),
+        ];
         extra.extend(self.extra_args.iter().cloned());
         lean_args(&self.model, &self.work_dir, &self.tools, &extra)
     }
@@ -288,6 +291,9 @@ pub struct Reply {
     /// The spoken part's sentences handed to a [`SpokenSink`] as they
     /// were written (empty: none was given, or nothing came in time).
     pub streamed: Vec<String>,
+    /// The spoken parts of answers nothing was streamed from (no
+    /// `<spoken>` in them): still to say.
+    pub unsaid: Vec<String>,
 }
 
 /// Where the spoken part of a reply goes while it is being written: a
@@ -363,6 +369,42 @@ pub struct Brain {
     /// The question being answered now is the user's ([`Brain::ask_user`]),
     /// not a job's result: only then may the write tools run.
     user_turn: std::sync::atomic::AtomicBool,
+    /// While a user's turn runs: where more words from them go
+    /// ([`inject`](Brain::inject)).
+    inject: Mutex<Option<mpsc::UnboundedSender<String>>>,
+    /// Claude echoes the user messages it takes (`--replay-user-messages`
+    /// works): words can go into a running turn.
+    replays: std::sync::atomic::AtomicBool,
+    /// Called when a user's turn ends, before the next turn can start
+    /// ([`crate::gate::Gate::turn_over`]).
+    turn_over: Mutex<Option<Arc<dyn Fn() + Send + Sync>>>,
+}
+
+/// Calls [`Brain::turn_over`]'s callback when a user's turn ends,
+/// however it ends (declared after the process's guard: dropped first).
+struct TurnOver<'a>(&'a Brain);
+
+impl Drop for TurnOver<'_> {
+    fn drop(&mut self) {
+        let f = self
+            .0
+            .turn_over
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
+        if let Some(f) = f {
+            f();
+        }
+    }
+}
+
+/// Closes a turn to more words when it ends, however it ends.
+struct InjectGuard<'a>(&'a Brain);
+
+impl Drop for InjectGuard<'_> {
+    fn drop(&mut self) {
+        *self.0.lock_inject() = None;
+    }
 }
 
 /// Clears [`Brain::user_turn`] when the turn ends, however it ends.
@@ -391,7 +433,34 @@ impl Brain {
             checked: std::sync::atomic::AtomicBool::new(false),
             generation: AtomicU64::new(0),
             user_turn: std::sync::atomic::AtomicBool::new(false),
+            inject: Mutex::new(None),
+            replays: std::sync::atomic::AtomicBool::new(false),
+            turn_over: Mutex::new(None),
         })
+    }
+
+    /// Call `f` whenever a user's turn ends (the brain still held: no
+    /// other turn has started).
+    pub fn set_turn_over(&self, f: Arc<dyn Fn() + Send + Sync>) {
+        *self.turn_over.lock().unwrap_or_else(|e| e.into_inner()) = Some(f);
+    }
+
+    fn lock_inject(&self) -> std::sync::MutexGuard<'_, Option<mpsc::UnboundedSender<String>>> {
+        self.inject.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// More words from the user while their turn runs: straight into the
+    /// running claude (it folds them in). False when no turn of the
+    /// user's takes them (none runs, a job's result is being read, or
+    /// this `claude` doesn't echo what it takes): ask them as a question
+    /// of their own then. The gate must have heard them first.
+    pub fn inject(&self, words: &str) -> bool {
+        if !self.in_user_turn() || !self.replays.load(Ordering::SeqCst) {
+            return false;
+        }
+        self.lock_inject()
+            .as_ref()
+            .is_some_and(|tx| tx.send(words.to_string()).is_ok())
     }
 
     pub fn config(&self) -> &BrainConfig {
@@ -524,6 +593,17 @@ impl Brain {
         // it never sees it), cleared when it ends.
         self.user_turn.store(user, Ordering::SeqCst);
         let _turn = TurnFlag(&self.user_turn);
+        // The user's turn takes more words while it runs.
+        let mut more = user.then(|| {
+            let (tx, rx) = mpsc::unbounded_channel();
+            *self.lock_inject() = Some(tx);
+            Injection {
+                rx,
+                added: Vec::new(),
+            }
+        });
+        let _more = InjectGuard(self);
+        let _over = user.then(|| TurnOver(self));
         let mut retried = false;
         loop {
             if let Some(msg) = self.gave_up_message(true) {
@@ -532,13 +612,10 @@ impl Brain {
             self.ensure(&mut slot).await?;
             let proc = slot.as_mut().expect("ensured");
             self.set_state(BrainState::Thinking, &self.cfg.model);
-            let prompt = format!(
-                "{}\n\n{}\n{}",
-                (self.context)(),
-                style.marker(),
-                question.trim()
-            );
-            let result = self.turn(proc, &prompt, sink.as_ref()).await;
+            // After a crash, what the user added goes with the question.
+            let question = with_added(question, more.as_ref().map_or(&[], |m| &m.added));
+            let prompt = format!("{}\n\n{}\n{question}", (self.context)(), style.marker());
+            let result = self.turn(proc, &prompt, sink.as_ref(), more.as_mut()).await;
             match result {
                 Ok(reply) => {
                     self.lock_failures().recent.clear();
@@ -763,44 +840,55 @@ impl Brain {
         }
     }
 
-    /// One question on `proc`.
+    /// One question on `proc`. In a user's turn, `more` brings the words
+    /// they add while it runs: each goes straight into claude's stdin as
+    /// another user message ([`added_message`]), and the turn ends once
+    /// claude took all of them (their replays, `--replay-user-messages`)
+    /// and answered: folded into the running answer (they came during a
+    /// tool call) or as a turn of their own right after (they came while
+    /// it wrote).
     async fn turn(
         &self,
         proc: &mut Proc,
         prompt: &str,
         sink: Option<&SpokenSink>,
+        mut more: Option<&mut Injection>,
     ) -> Result<Reply, TurnError> {
-        let line =
-            vibe_agent::chat::user_message_line(&[ContentBlock::Text(prompt.into())], |_| {
-                Err("no files".into())
-            })
-            .map_err(TurnError::Failed)?;
-        let write = async {
-            proc.stdin.write_all(line.as_bytes()).await?;
-            proc.stdin.write_all(b"\n").await?;
-            proc.stdin.flush().await
-        };
-        if let Err(e) = write.await {
-            return Err(TurnError::Crashed(format!("writing to claude: {e}")));
-        }
-        let deadline = tokio::time::Instant::now() + self.cfg.turn_timeout;
+        write_user(proc, prompt).await?;
+        let mut written = 1usize;
+        let mut replayed = 0usize;
+        let mut deadline = tokio::time::Instant::now() + self.cfg.turn_timeout;
         let mut parser = vibe_agent::chat::StreamParser::new();
         let mut turn = TurnText::default();
+        // The answers of the turns taken before (words added while it
+        // wrote get a turn of their own).
+        let mut before: Vec<(String, bool)> = Vec::new();
+        // How much was streamed when the current one started.
+        let mut streamed_at = 0usize;
         // The spoken part, a sentence at a time as it's written.
         let mut spoken = crate::style::SpokenStream::new();
         let mut message = 0u32;
         let mut streamed = Vec::new();
-        let mut emit = |text: Option<String>, message: u32| {
-            if let (Some(t), Some(sink)) = (text, sink) {
-                sink(&t, message);
-                streamed.push(t);
-            }
-        };
         loop {
-            let next = tokio::time::timeout_at(deadline, proc.lines.recv()).await;
+            let next = tokio::select! {
+                l = tokio::time::timeout_at(deadline, proc.lines.recv()) => Next::Line(l),
+                Some(words) = next_added(&mut more) => Next::Added(words),
+            };
             let line = match next {
-                Err(_) => return Err(TurnError::TimedOut),
-                Ok(None) => {
+                Next::Added(words) => {
+                    self.hub.debug(
+                        DebugKind::Brain,
+                        "more words, into the running turn",
+                        &words,
+                    );
+                    write_user(proc, &added_message(&words)).await?;
+                    written += 1;
+                    // They get their time too.
+                    deadline = tokio::time::Instant::now() + self.cfg.turn_timeout;
+                    continue;
+                }
+                Next::Line(Err(_)) => return Err(TurnError::TimedOut),
+                Next::Line(Ok(None)) => {
                     // Let the exit status and stderr arrive.
                     tokio::time::sleep(Duration::from_millis(100)).await;
                     let status = proc.exited.borrow().clone().unwrap_or_default();
@@ -812,50 +900,181 @@ impl Brain {
                         .join(": ");
                     return Err(TurnError::Crashed(clip(why.trim(), 600)));
                 }
-                Ok(Some(l)) => l,
+                Next::Line(Ok(Some(l))) => l,
             };
+            if is_replay(&line) {
+                replayed += 1;
+                self.replays.store(true, Ordering::SeqCst);
+            }
             let (events, info) = parser.feed(&line);
             for ev in events {
                 match turn.take(ev) {
                     Some(Top::Message) => {
-                        emit(spoken.next_message(), message);
+                        emit(sink, &mut streamed, spoken.next_message(), message);
                         message += 1;
                     }
-                    Some(Top::Text(t)) => emit(spoken.push(&t), message.max(1)),
+                    Some(Top::Text(t)) => {
+                        emit(sink, &mut streamed, spoken.push(&t), message.max(1))
+                    }
                     None => {}
                 }
             }
-            if info.result {
-                emit(spoken.next_message(), message.max(1));
-                let v: Value = serde_json::from_str(&line).unwrap_or(Value::Null);
-                let is_error = v["is_error"].as_bool().unwrap_or(false);
-                let result_text = v["result"].as_str().unwrap_or_default().to_string();
-                if is_error {
-                    let why = if result_text.trim().is_empty() {
-                        v["subtype"].as_str().unwrap_or("error").to_string()
-                    } else {
-                        result_text
-                    };
-                    return Err(TurnError::Failed(clip(why.trim(), 600)));
-                }
-                let text = turn.answer();
-                let text = if text.trim().is_empty() {
-                    result_text
-                } else {
-                    text
-                };
-                let (text, end) = crate::ears::conversation::take_end(&text);
-                let split = crate::style::split_reply(&text);
-                return Ok(Reply {
-                    text: split.full,
-                    spoken: split.spoken,
-                    tools: turn.tools,
-                    end,
-                    streamed,
-                });
+            if !info.result {
+                continue;
             }
+            emit(sink, &mut streamed, spoken.next_message(), message.max(1));
+            let v: Value = serde_json::from_str(&line).unwrap_or(Value::Null);
+            let is_error = v["is_error"].as_bool().unwrap_or(false);
+            let result_text = v["result"].as_str().unwrap_or_default().to_string();
+            if is_error {
+                let why = if result_text.trim().is_empty() {
+                    v["subtype"].as_str().unwrap_or("error").to_string()
+                } else {
+                    result_text
+                };
+                return Err(TurnError::Failed(clip(why.trim(), 600)));
+            }
+            let text = turn.answer();
+            let text = if text.trim().is_empty() {
+                result_text
+            } else {
+                text
+            };
+            // Words added and not taken yet: claude answers them next.
+            let waiting = replayed < written && replayed > 0;
+            // Or added just now: in they go, and it waits for them. Taken
+            // under the lock `inject` sends under: none can fall between.
+            let late = match more.as_deref_mut() {
+                Some(m) if !waiting => {
+                    let mut tx = self.lock_inject();
+                    match m.rx.try_recv() {
+                        Ok(words) => Some(words),
+                        Err(_) => {
+                            // Nothing more: no more words go into this turn.
+                            *tx = None;
+                            None
+                        }
+                    }
+                }
+                _ => None,
+            };
+            if let (Some(words), Some(m)) = (&late, more.as_deref_mut()) {
+                m.added.push(words.clone());
+                self.hub
+                    .debug(DebugKind::Brain, "more words, into the running turn", words);
+                write_user(proc, &added_message(words)).await?;
+                written += 1;
+            }
+            let streamed_now = streamed.len();
+            if waiting || late.is_some() {
+                before.push((text, streamed_now > streamed_at));
+                streamed_at = streamed_now;
+                let tools = std::mem::take(&mut turn.tools);
+                turn = TurnText {
+                    tools,
+                    ..TurnText::default()
+                };
+                continue;
+            }
+            before.push((text, streamed_now > streamed_at));
+            let mut full = Vec::new();
+            let mut said = Vec::new();
+            let mut unsaid = Vec::new();
+            let mut end = false;
+            for (text, streamed_in) in before.iter().filter(|(t, _)| !t.trim().is_empty()) {
+                // The last answer says whether it's done.
+                let (text, e) = crate::ears::conversation::take_end(text);
+                end = e;
+                let split = crate::style::split_reply(&text);
+                full.push(split.full);
+                if !streamed_in {
+                    unsaid.push(split.spoken.clone());
+                }
+                said.push(split.spoken);
+            }
+            return Ok(Reply {
+                text: full.join("\n\n"),
+                spoken: said.join(" "),
+                tools: turn.tools,
+                end,
+                streamed,
+                unsaid,
+            });
         }
     }
+}
+
+/// Hand `text` (when there is some) to `sink` (when there is one), and
+/// keep it.
+fn emit(sink: Option<&SpokenSink>, streamed: &mut Vec<String>, text: Option<String>, message: u32) {
+    if let (Some(t), Some(sink)) = (text, sink) {
+        sink(&t, message);
+        streamed.push(t);
+    }
+}
+
+/// Words the user added to a running turn ([`Brain::inject`]).
+struct Injection {
+    rx: mpsc::UnboundedReceiver<String>,
+    /// All of them so far (a retry after a crash asks them again).
+    added: Vec<String>,
+}
+
+/// What the turn got next.
+enum Next {
+    Line(Result<Option<String>, tokio::time::error::Elapsed>),
+    Added(String),
+}
+
+/// The next words added (never, without an injection).
+async fn next_added(more: &mut Option<&mut Injection>) -> Option<String> {
+    match more {
+        Some(m) => {
+            let words = m.rx.recv().await?;
+            m.added.push(words.clone());
+            Some(words)
+        }
+        None => std::future::pending().await,
+    }
+}
+
+/// The user message that brings words added mid-turn (the system prompt
+/// explains it).
+pub fn added_message(words: &str) -> String {
+    format!("<added>\n{}\n</added>", words.trim())
+}
+
+/// `question` with the words added to it (asked again after a crash).
+fn with_added(question: &str, added: &[String]) -> String {
+    let mut out = question.trim().to_string();
+    for a in added {
+        out.push_str("\n\n");
+        out.push_str(&added_message(a));
+    }
+    out
+}
+
+/// A user message Claude took, echoed back (`--replay-user-messages`).
+fn is_replay(line: &str) -> bool {
+    line.contains("\"isReplay\"")
+        && serde_json::from_str::<Value>(line)
+            .is_ok_and(|v| v["type"] == "user" && v["isReplay"] == true)
+}
+
+/// Write a user message with `text` to `proc`.
+async fn write_user(proc: &mut Proc, text: &str) -> Result<(), TurnError> {
+    let line = vibe_agent::chat::user_message_line(&[ContentBlock::Text(text.into())], |_| {
+        Err("no files".into())
+    })
+    .map_err(TurnError::Failed)?;
+    let write = async {
+        proc.stdin.write_all(line.as_bytes()).await?;
+        proc.stdin.write_all(b"\n").await?;
+        proc.stdin.flush().await
+    };
+    write
+        .await
+        .map_err(|e| TurnError::Crashed(format!("writing to claude: {e}")))
 }
 
 /// The answer's text, gathered from a turn's events.

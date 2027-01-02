@@ -353,8 +353,10 @@ impl Jarvis {
         let Some(ears) = self.ears.clone() else {
             return;
         };
+        // "End of speech → first sound" is timed from here.
+        let heard = std::time::Instant::now();
         let users = self.users_line(&ears, &u);
-        if users && !self.act(&ears, &u).await {
+        if users && !self.act(&ears, &u, heard).await {
             // The user's words, taken here (a dismiss, a hold phrase, a
             // line for someone else, "Say again?"): they confirm nothing
             // the brain read back.
@@ -430,7 +432,12 @@ impl Jarvis {
 
     /// A line of the user's: what to do about it. True when the brain
     /// heard it (else the words were taken here).
-    async fn act(self: &Arc<Self>, ears: &Arc<Ears>, u: &Utterance) -> bool {
+    async fn act(
+        self: &Arc<Self>,
+        ears: &Arc<Ears>,
+        u: &Utterance,
+        heard: std::time::Instant,
+    ) -> bool {
         let log = |text: &str, detail: &str| self.hub.debug(DebugKind::Ears, text, detail);
         let in_conv = u.trigger == Trigger::Conversation || ears.control.in_conversation();
         // A call: the wake word or the hotkey (it opens a conversation).
@@ -558,15 +565,20 @@ impl Jarvis {
             addressee::Verdict::ToMe => {}
         }
         // One brain turn at a time; a conversation line waiting for its
-        // turn is dropped if the conversation closed meanwhile.
-        let _turn = ears.turn_lock.lock().await;
+        // turn is dropped if the conversation closed meanwhile. But while
+        // a turn of the user's runs, their words go straight into it.
+        let _turn = if self.brain.in_user_turn() {
+            None
+        } else {
+            Some(ears.turn_lock.lock().await)
+        };
         if u.trigger == Trigger::Conversation && !ears.control.in_conversation() {
             log("ignored: the conversation closed", &text);
             return false;
         }
         log("accepted", &text);
         self.open_conversation(u);
-        let turn = self.converse(&text).await;
+        let turn = self.converse_at(&text, heard).await;
         if turn.end {
             match self.pending_question() {
                 Some(why) => log(

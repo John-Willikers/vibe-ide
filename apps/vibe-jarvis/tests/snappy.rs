@@ -438,3 +438,253 @@ async fn long_tool_work_goes_on_in_the_background_and_he_reports_back() {
     // The plan is current: follow-ups go to it.
     assert!(jarvis.plans.current().is_some());
 }
+
+fn brain_log(j: &Jarvis) -> Vec<String> {
+    j.hub.panel().debug.into_iter().map(|d| d.text).collect()
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn words_added_mid_turn_go_into_the_running_claude_and_are_answered_in_that_turn() {
+    let r = rig(0, 20).await;
+    r.acks_made().await;
+    // During tool work: folded into the answer.
+    let j = Arc::clone(&r.jarvis);
+    let asked = tokio::spawn(async move { j.ask("work 2 the server").await });
+    wait_for("him on it", || {
+        r.tts.said().iter().any(|t| t == "On it, checking now.")
+    })
+    .await;
+    // Done saying it (over his talk, the ack would wait its turn).
+    wait_for("quiet", || !r.jarvis.hub.is_speaking()).await;
+    let t = Instant::now();
+    let (ack, err) = r.jarvis.ask("and the PC too").await;
+    let took = t.elapsed();
+    assert!(!err);
+    // Back at once with the ack; the words went into the running turn.
+    assert!(
+        vibe_jarvis::ack::Kind::Adding
+            .phrases()
+            .contains(&ack.as_str()),
+        "{ack}"
+    );
+    assert!(took < Duration::from_millis(300), "{took:?}");
+    assert!(!asked.is_finished());
+    let (text, err) = asked.await.unwrap();
+    assert!(!err, "{text}");
+    assert_eq!(
+        text,
+        "Full: Done with the server. You added: and the PC too."
+    );
+    let log = brain_log(&r.jarvis);
+    assert!(
+        log.iter().any(|l| l == "added to the running turn"),
+        "{log:#?}"
+    );
+    assert!(
+        log.iter().any(|l| l == "more words, into the running turn"),
+        "{log:#?}"
+    );
+    wait_for("the ack's sound timed", || !r.ack_latencies().is_empty()).await;
+    let added_ack = *r.ack_latencies().last().unwrap();
+    eprintln!("added words → first sound (the ack): {added_ack:?}");
+    assert!(added_ack < Duration::from_millis(150), "{added_ack:?}");
+    // One answer in the panel for both lines; both lines are the user's.
+    assert_eq!(r.jarvis_lines(), [text]);
+    let users = r
+        .jarvis
+        .hub
+        .panel()
+        .conversation
+        .into_iter()
+        .filter(|c| c.who == Who::User)
+        .count();
+    assert_eq!(users, 2);
+
+    // While it writes (no tool call): claude answers them right after,
+    // still in the same turn.
+    let j = Arc::clone(&r.jarvis);
+    let asked = tokio::spawn(async move {
+        j.ask("stream Checking the build now. It went green an hour ago. Nothing else is red.")
+            .await
+    });
+    wait_for("the first sentence", || {
+        r.tts.said().iter().any(|t| t == "Checking the build now.")
+    })
+    .await;
+    let (_, err) = r.jarvis.ask("what about the tests?").await;
+    assert!(!err);
+    let (text, err) = asked.await.unwrap();
+    assert!(!err, "{text}");
+    assert_eq!(
+        text,
+        "Full: Checking the build now. It went green an hour ago. Nothing else is red.\n\n\
+         You asked: what about the tests?"
+    );
+    wait_for("the second answer said", || {
+        r.tts
+            .said()
+            .iter()
+            .any(|t| t.contains("what about the tests"))
+    })
+    .await;
+    // Nothing is left over for the next turn.
+    let (text, _) = r.jarvis.ask("hello there").await;
+    assert_eq!(text, "You asked: hello there");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_do_it_added_mid_turn_is_only_honoured_after_the_read_back() {
+    setup_env();
+    let tmp = tempfile::tempdir().unwrap();
+    let state = daemon_with_echo_agent(&tmp.path().join("srv"));
+    let _daemon = Daemon::start(&state).await;
+    let (jarvis, _ui) = start_app(app_config(
+        tmp.path(),
+        vec![local_host("box", "server", &state)],
+    ))
+    .await;
+    all_up(&jarvis).await;
+    let slot = jarvis.pool.find(Some("box")).unwrap().remove(0);
+    slot.request(vibe_proto::ClientMsg::CreateProject {
+        name: "vibe-ide".into(),
+    })
+    .await
+    .unwrap();
+    let (text, err) = jarvis
+        .ask(r#"start one || tool start_session {"project": "vibe-ide", "prompt": "fix it"}"#)
+        .await;
+    assert!(
+        !err && text.starts_with("start_session said: Started"),
+        "{text}"
+    );
+    let sid = slot
+        .lock()
+        .sessions
+        .keys()
+        .next()
+        .cloned()
+        .expect("a session");
+
+    // "End it": held for "do it"; the user's "do it" comes while that
+    // turn still runs, and Claude confirms at once: refused.
+    let j = Arc::clone(&jarvis);
+    let q = format!(
+        r#"end it || holdwait 2 end_session {{"session": "{}"}}"#,
+        &sid[..8]
+    );
+    let asked = tokio::spawn(async move { j.ask(&q).await });
+    wait_for("the read-back held", || !jarvis.gate.pending().is_empty()).await;
+    let (_, err) = jarvis.ask("do it").await;
+    assert!(!err);
+    let (text, err) = asked.await.unwrap();
+    assert!(!err, "{text}");
+    assert!(
+        text.starts_with("confirm said (error): Refused: the user hasn't answered the read-back"),
+        "{text}"
+    );
+    assert!(slot.lock().sessions.contains_key(&sid));
+    // Their "do it" after the read-back: done.
+    let (text, _) = jarvis.ask(r#"do it || tool confirm {"id": "c1"}"#).await;
+    assert!(text.starts_with("confirm said: Ended"), "{text}");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_job_result_turn_takes_no_added_words_and_cant_confirm() {
+    setup_env();
+    let tmp = tempfile::tempdir().unwrap();
+    let state = daemon_with_echo_agent(&tmp.path().join("srv"));
+    let _daemon = Daemon::start(&state).await;
+    let mut cfg = app_config(tmp.path(), vec![local_host("box", "server", &state)]);
+    // Every brain turn takes a second and a half: time to talk over one.
+    cfg.brain.extra_args.push("--fake-delay=1500".into());
+    let (jarvis, _ui) = start_app(cfg).await;
+    all_up(&jarvis).await;
+    let slot = jarvis.pool.find(Some("box")).unwrap().remove(0);
+    slot.request(vibe_proto::ClientMsg::CreateProject {
+        name: "vibe-ide".into(),
+    })
+    .await
+    .unwrap();
+    let (text, _) = jarvis
+        .ask(r#"start one || tool start_session {"project": "vibe-ide", "prompt": "fix it"}"#)
+        .await;
+    assert!(text.starts_with("start_session said: Started"), "{text}");
+    let sid = slot.lock().sessions.keys().next().cloned().unwrap();
+    let (text, _) = jarvis
+        .ask(&format!(
+            r#"end it || tool end_session {{"session": "{}"}}"#,
+            &sid[..8]
+        ))
+        .await;
+    assert!(text.contains("confirm with id \"c1\""), "{text}");
+    // An Opus job whose result turn tries to confirm it.
+    let sneaky = format!(
+        "tool escalate {}",
+        serde_json::json!({
+            "request": "audit it AFTER: tool confirm {\"id\": \"c1\"}",
+            "tier": "opus",
+            "reason": "hard"
+        })
+    );
+    let (text, _) = jarvis.ask(&sneaky).await;
+    assert!(text.contains("escalate said"), "{text}");
+    // The job's done: its result turn is running (not the user's).
+    wait_for("the job done", || {
+        jarvis
+            .jobs
+            .get("j1")
+            .is_some_and(|j| j.state == vibe_client::jarvis::JobState::Done)
+    })
+    .await;
+    wait_for("the result turn", || {
+        jarvis.hub.status().brain.state == vibe_client::jarvis::BrainState::Thinking
+    })
+    .await;
+    assert!(!jarvis.brain.in_user_turn());
+    // "Do it" now: not into that turn; a turn of its own after it.
+    let (text, _) = jarvis.ask("do it").await;
+    assert_eq!(text, "You asked: do it");
+    let log = brain_log(&jarvis);
+    assert!(
+        !log.iter().any(|l| l == "added to the running turn"),
+        "{log:#?}"
+    );
+    let gist = jarvis
+        .hub
+        .panel()
+        .conversation
+        .into_iter()
+        .find(|c| c.text.starts_with("Here's the gist, boss: Gist: audit"))
+        .expect("the job's gist")
+        .text;
+    assert!(
+        gist.contains("confirm said (error): Refused: confirm only runs while answering"),
+        "{gist}"
+    );
+    assert!(slot.lock().sessions.contains_key(&sid));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_crash_mid_turn_with_added_words_restarts_and_answers_them() {
+    let r = rig_with(0, 20, false).await;
+    let j = Arc::clone(&r.jarvis);
+    let asked = tokio::spawn(async move { j.ask("crash after more").await });
+    wait_for("the turn running", || r.jarvis.brain.in_user_turn()).await;
+    // Claude echoes what it takes; words go in once it did.
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    let (text, _) = r.jarvis.ask("and the PC too").await;
+    assert_eq!(text, vibe_jarvis::app::ADDED);
+    let (text, err) = asked.await.unwrap();
+    assert!(!err, "{text}");
+    // Restarted, and asked again with the added words.
+    assert!(
+        text.starts_with("Back on my feet: crash after more"),
+        "{text}"
+    );
+    assert!(text.contains("<added>\nand the PC too\n</added>"), "{text}");
+    let starts = std::fs::read_to_string(r._tmp.path().join("fake-state/starts")).unwrap();
+    assert_eq!(starts.lines().count(), 2, "{starts}");
+    // The next turn is clean.
+    let (text, _) = r.jarvis.ask("hello there").await;
+    assert_eq!(text, "You asked: hello there");
+}

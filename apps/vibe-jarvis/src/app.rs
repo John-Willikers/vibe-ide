@@ -132,6 +132,9 @@ pub struct Jarvis {
     pub presence: crate::presence::Presence,
     /// Tool calls carrying on in the background.
     pub background: Arc<crate::background::Background>,
+    /// The user's turn being said as it's written (words added to it
+    /// re-arm it).
+    stream: std::sync::Mutex<Option<Arc<crate::reply::Streamed>>>,
     /// "Check for Claude again".
     recheck: tokio::sync::Notify,
 }
@@ -232,8 +235,19 @@ impl Jarvis {
             announcer,
             presence: crate::presence::Presence::new(),
             background,
+            stream: std::sync::Mutex::new(None),
             recheck: tokio::sync::Notify::new(),
         });
+        {
+            // A user's turn over (with the brain still held): what it held
+            // is read back, only the user's words from then on confirm it.
+            let weak = Arc::downgrade(&jarvis);
+            jarvis.brain.set_turn_over(Arc::new(move || {
+                if let Some(j) = weak.upgrade() {
+                    j.gate.turn_over();
+                }
+            }));
+        }
         jarvis.publish_voice();
         if jarvis.cfg.acks {
             // Their audio made now: an ack plays with no wait.
@@ -559,6 +573,12 @@ impl Jarvis {
             self.hub.jarvis_said(&reply);
             return Turn::said(&reply);
         }
+        // A turn of the user's is running: these words go into it, no
+        // waiting (the gate heard them above, so a "do it" among them is
+        // weighed like any words of theirs: after the read-back only).
+        if self.brain.inject(text) {
+            return self.added(text, heard);
+        }
         self.jobs.take_turn_lines();
         // Before the brain is asked: the ack, at once.
         self.hub.time_line(heard, true);
@@ -574,10 +594,12 @@ impl Jarvis {
                 self.ears.as_ref().map(|e| Arc::clone(&e.control)),
             )
         });
+        *self.lock_stream() = streamed.clone();
         let answer = match &streamed {
             Some(s) => self.brain.ask_user_streaming(text, style, s.sink()).await,
             None => self.brain.ask_user(text, style).await,
         };
+        *self.lock_stream() = None;
         // What an escalation made during the turn has to say, whatever
         // the brain's own words (spoken too: "Let me chew on that").
         let lines = self.jobs.take_turn_lines();
@@ -609,7 +631,18 @@ impl Jarvis {
                     // Said as it came: what's left is what an escalation
                     // has to say (unless the conversation closed meanwhile).
                     Some(s) => {
-                        let said = s.said();
+                        // An answer with no spoken part to stream (to
+                        // words added mid-turn): its lead, said now.
+                        for part in reply.unsaid.iter().filter(|p| !p.trim().is_empty()) {
+                            if !s.quiet() {
+                                self.hub.say_part(part);
+                            }
+                        }
+                        let said = [s.said(), reply.unsaid.join(" ")]
+                            .into_iter()
+                            .filter(|t| !t.trim().is_empty())
+                            .collect::<Vec<_>>()
+                            .join(" ");
                         let spoken = crate::jobs::with_lines(&said, &lines);
                         let rest = spoken[..spoken.len() - said.len()].trim();
                         if !rest.is_empty() && !s.quiet() {
@@ -626,6 +659,7 @@ impl Jarvis {
                     text: full,
                     is_error: false,
                     end: reply.end,
+                    injected: false,
                 }
             }
             Err(msg) => {
@@ -635,9 +669,40 @@ impl Jarvis {
                     text: msg,
                     is_error: true,
                     end: false,
+                    injected: false,
                 }
             }
         }
+    }
+
+    /// The words went into the running turn: the ack ("Got it, adding
+    /// that."), and what's written from now on is said even if he was
+    /// stopped to hear them.
+    fn added(&self, text: &str, heard: std::time::Instant) -> Turn {
+        self.hub.debug(
+            DebugKind::Brain,
+            "added to the running turn",
+            crate::hub::clip(text, 200).as_str(),
+        );
+        if let Some(s) = self.lock_stream().as_ref() {
+            s.rearm();
+        }
+        self.hub.time_line(heard, false);
+        let phrase = (self.cfg.acks && self.hub.streams())
+            .then(|| self.hub.pick_ack(crate::ack::Kind::Adding))
+            .flatten();
+        if let Some(p) = phrase {
+            self.hub.say_ack(p);
+        }
+        Turn {
+            text: phrase.unwrap_or(ADDED).to_string(),
+            injected: true,
+            ..Turn::default()
+        }
+    }
+
+    fn lock_stream(&self) -> std::sync::MutexGuard<'_, Option<Arc<crate::reply::Streamed>>> {
+        self.stream.lock().unwrap_or_else(|e| e.into_inner())
     }
 
     /// An override phrase: escalate its request (or, with just the
@@ -1002,7 +1067,13 @@ pub struct Turn {
     pub is_error: bool,
     /// The brain said the conversation is done.
     pub end: bool,
+    /// The words went into the turn already running (its answer covers
+    /// them; `text` is just the ack).
+    pub injected: bool,
 }
+
+/// What a line added to the running turn gets back when no ack is said.
+pub const ADDED: &str = "Added that to what I'm on.";
 
 impl Turn {
     fn said(text: &str) -> Self {

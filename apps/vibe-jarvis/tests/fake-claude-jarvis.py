@@ -286,7 +286,7 @@ def turn(n, line):
     replay(line)
     if DELAY:
         time.sleep(DELAY)
-    if q.startswith("stream "):
+    if q.lower().startswith("stream "):
         # Sonnet writing: the spoken part first, word by word (0.15 s
         # apart), then the full text.
         text = q[len("stream "):].strip()
@@ -295,7 +295,7 @@ def turn(n, line):
         stream_say(f"msg_{n}", pieces, 0.15)
         result()
         return
-    if q.startswith("work "):
+    if q.lower().startswith("work "):
         # Reply first, then tool work for SECS taking more words from the
         # user, then the answer to all of it:
         #   work SECS TEXT
@@ -309,7 +309,7 @@ def turn(n, line):
         stream_say(f"msg_{n}_end", [f"<spoken>{answer}</spoken>", f"\n\nFull: {answer}"], 0.02)
         result()
         return
-    if q.startswith("holdwait "):
+    if q.lower().startswith("holdwait "):
         # A risky tool (held for "do it"), then SECS taking more words; a
         # "do it" among them: confirm in this same turn.
         #   holdwait SECS TOOL {json}
