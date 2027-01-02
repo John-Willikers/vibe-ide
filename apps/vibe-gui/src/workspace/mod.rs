@@ -189,6 +189,11 @@ pub struct Workspace {
     /// A session to show once the list has it (a notification clicked
     /// before the workspace loaded its sessions).
     pending_reveal: Option<String>,
+    /// The revealed session's Plan tab is wanted (an Epic Jarvis started).
+    reveal_plan_tab: bool,
+    /// A Plan thread to select once the planner list has it (one Jarvis
+    /// just started).
+    pending_plan_thread: Option<String>,
 }
 
 /// Id type of the background sub-agent toasts (one per session).
@@ -311,6 +316,8 @@ impl Workspace {
             follow: HashMap::new(),
             follow_timers: HashMap::new(),
             pending_reveal: None,
+            reveal_plan_tab: false,
+            pending_plan_thread: None,
         };
         ws.load_sessions(cx);
         ws.load_archived(cx);
@@ -645,7 +652,74 @@ impl Workspace {
     /// yet.
     pub fn reveal_session(&mut self, id: String, cx: &mut Context<Self>) {
         self.pending_reveal = Some(id);
+        self.reveal_plan_tab = false;
+        self.pending_plan_thread = None;
         self.try_reveal(cx);
+    }
+
+    /// Show session `id` on its Plan tab (an Epic session's stages), as
+    /// [`reveal_session`](Self::reveal_session) does.
+    pub fn reveal_session_plan(&mut self, id: String, cx: &mut Context<Self>) {
+        self.reveal_session(id, cx);
+        if self.pending_reveal.is_some() {
+            self.reveal_plan_tab = true;
+        } else {
+            self.open_plan(cx);
+        }
+    }
+
+    /// The Plan tab on Plan thread `id` (its id or first 8+ characters),
+    /// now, or as soon as the planner list has it.
+    pub fn show_plan_thread(&mut self, id: String, cx: &mut Context<Self>) {
+        self.pending_reveal = None;
+        self.reveal_plan_tab = false;
+        self.pending_plan_thread = Some(id);
+        if self.mode != MainMode::Plan {
+            self.show_mode(MainMode::Plan, cx);
+        }
+        self.try_plan_thread(cx);
+    }
+
+    fn try_plan_thread(&mut self, cx: &mut Context<Self>) {
+        let Some(id) = self.pending_plan_thread.clone() else {
+            return;
+        };
+        let Some(full) = self
+            .planners
+            .iter()
+            .find(|s| logic::jarvis_follow::same_id(&id, &s.id))
+            .map(|s| s.id.clone())
+        else {
+            return;
+        };
+        self.pending_plan_thread = None;
+        if self.mode != MainMode::Plan {
+            self.show_mode(MainMode::Plan, cx);
+        }
+        self.plan.update(cx, |p, cx| p.select(full, cx));
+    }
+
+    /// What is on screen (for "already shown"): the host is the app's.
+    pub fn showing<'a>(&'a self, cx: &'a gpui::App) -> logic::jarvis_follow::Showing<'a> {
+        let plan_tab = match &self.center {
+            Center::Plan(v) => Some(v.read(cx).session_id()),
+            _ => None,
+        };
+        let sessions = self.mode == MainMode::Sessions;
+        logic::jarvis_follow::Showing {
+            host: None,
+            project: Some(self.project.id.as_str()),
+            session: self
+                .selected
+                .as_deref()
+                .filter(|_| sessions && matches!(self.center, Center::Session)),
+            session_plan: plan_tab.filter(|_| sessions),
+            plan_thread: if self.mode == MainMode::Plan {
+                self.plan.read(cx).selected_thread()
+            } else {
+                None
+            },
+        }
     }
 
     fn try_reveal(&mut self, cx: &mut Context<Self>) {
@@ -668,6 +742,9 @@ impl Workspace {
         if let Some(full) = full {
             self.pending_reveal = None;
             self.select_session(full, cx);
+            if std::mem::take(&mut self.reveal_plan_tab) {
+                self.open_plan(cx);
+            }
         } else if self.planners.iter().any(|s| s.id == id) {
             self.pending_reveal = None;
             self.show_mode(MainMode::Plan, cx);

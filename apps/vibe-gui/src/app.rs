@@ -43,6 +43,7 @@ use crate::feedback::{FeedbackEvent, FeedbackView};
 use crate::host_picker::{HostPicker, HostPickerEvent};
 use crate::jarvis_panel::{JarvisCenter, JarvisEvent};
 use crate::logic::hosts;
+use crate::logic::jarvis_follow::{self as follow_rules, OpenSource};
 use crate::logic::keymap::Command;
 use crate::move_project::{MoveCenter, MoveEvent};
 use crate::notify::{NotifyCenter, NotifyEvent};
@@ -65,6 +66,10 @@ const INDEX_REFRESH: Duration = Duration::from_millis(150);
 /// Id type of the hub's toasts (one per link: a newer one about the same
 /// session replaces the older).
 struct HubToast;
+
+/// Id type of the "Jarvis started X — Show" notices (one per target: a
+/// later follow of the same thing replaces it).
+struct JarvisFollowToast;
 
 /// What fills the window below the top bar.
 #[derive(Debug, Clone)]
@@ -96,8 +101,9 @@ pub struct VibeApp {
     rt: Handle,
     /// `None` while the host picker is shown.
     target: Option<Target>,
-    /// A project to open once connected (`--project`, Jarvis).
-    pending_open: Option<OpenProject>,
+    /// A project to open once connected (`--project`, Jarvis), and who
+    /// asked (a follow never brings the window forward).
+    pending_open: Option<(OpenProject, OpenSource)>,
     vibed: PathBuf,
     screen: Screen,
     link: Link,
@@ -282,7 +288,10 @@ impl VibeApp {
                     window.activate_window();
                     this.set_jarvis_panel(true, window, cx);
                 }
-                JarvisEvent::Open(req) => this.open_from_jarvis(req.clone(), window, cx),
+                JarvisEvent::Open(req) => {
+                    this.open_from_jarvis(req.clone(), OpenSource::OpenGui, window, cx)
+                }
+                JarvisEvent::Follow(f) => this.follow_jarvis((**f).clone(), window, cx),
             },
         );
         let notify_seen = cx.observe(&notify, |_, _, cx| cx.notify());
@@ -369,7 +378,7 @@ impl VibeApp {
             app_settings::change(cx, |s| s.resume_after_update = None);
         }
         if let Some(req) = open {
-            app.pending_open = Some(req);
+            app.pending_open = Some((req, OpenSource::CommandLine));
             if target.is_none() {
                 app.choose(HostChoice::Local, cx);
                 return app;
@@ -2087,18 +2096,27 @@ impl VibeApp {
         .detach();
     }
 
-    /// Jarvis asks to open `req` ("work on AOS-Godot"): on this host now,
-    /// or after switching to `req.host` (the connection drops, the new one
-    /// opens it once up).
-    fn open_from_jarvis(&mut self, req: OpenProject, window: &mut Window, cx: &mut Context<Self>) {
-        window.activate_window();
+    /// Jarvis asks to open `req` ("work on AOS-Godot", or a follow): on
+    /// this host now, or after switching to `req.host` (the connection
+    /// drops, the new one opens it once up). Only `open_gui` brings the
+    /// window forward ([`OpenSource::raises_window`]).
+    fn open_from_jarvis(
+        &mut self,
+        req: OpenProject,
+        source: OpenSource,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if source.raises_window() {
+            window.activate_window();
+        }
         let here = self.target_choice().map(|c| c.presence_key());
         if req.host.is_empty() || here.as_deref() == Some(req.host.as_str()) {
             if matches!(self.link, Link::Up) {
-                self.open_requested(req, window, cx);
+                self.open_requested(req, source, window, cx);
             } else {
                 // Connecting or reconnecting: once it's up.
-                self.pending_open = Some(req);
+                self.pending_open = Some((req, source));
             }
             return;
         }
@@ -2113,15 +2131,115 @@ impl VibeApp {
         } else {
             self.show_picker(window, cx);
         }
-        self.pending_open = Some(req);
+        self.pending_open = Some((req, source));
         self.choose(choice, cx);
+    }
+
+    /// Jarvis started something (`f`): show it, post a notice with Show,
+    /// or leave it, per "Follow Jarvis" and the user's last input here;
+    /// the window never comes forward for it. Jarvis hears what was done.
+    fn follow_jarvis(
+        &mut self,
+        f: vibe_client::jarvis::Follow,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let mode = app_settings::get(cx).jarvis.follow;
+        let shown = self.shows(&f.open, cx);
+        let (decision, why) = follow_rules::decide(mode, crate::presence::since_app_input(), shown);
+        log::info!(
+            "jarvis: follow {} ({:?}): {decision:?}{}",
+            f.what,
+            f.open,
+            if why.is_empty() {
+                String::new()
+            } else {
+                format!(" ({why})")
+            }
+        );
+        match decision {
+            follow_rules::Decision::Switch => {
+                self.open_from_jarvis(f.open.clone(), OpenSource::Follow, window, cx)
+            }
+            follow_rules::Decision::Notice => self.follow_notice(&f, window, cx),
+            follow_rules::Decision::Skip => {}
+        }
+        let here = self.target_choice().map(|c| c.presence_key());
+        let gui = follow_rules::gui_name(std::process::id(), here.as_deref());
+        self.jarvis
+            .update(cx, |j, _| j.followed(f.id, decision.outcome(), gui, why));
+    }
+
+    /// "Jarvis started X — Show": an in-app notice (never a system one:
+    /// clicking that would bring the window forward).
+    fn follow_notice(
+        &mut self,
+        f: &vibe_client::jarvis::Follow,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        use gpui_component::button::Button;
+        let key = SharedString::from(format!(
+            "{}/{}/{}",
+            f.open.host,
+            f.open.project,
+            f.open
+                .plan_thread
+                .as_deref()
+                .or(f.open.session.as_deref())
+                .unwrap_or_default()
+        ));
+        let app = cx.entity().downgrade();
+        let open = f.open.clone();
+        let toast = Notification::new()
+            .with_type(gpui_component::notification::NotificationType::Info)
+            .id1::<JarvisFollowToast>(key)
+            .message(follow_rules::notice_text(&f.what))
+            .action(move |_, _, cx| {
+                let app = app.clone();
+                let open = open.clone();
+                let note = cx.entity().downgrade();
+                Button::new("jarvis-follow-show")
+                    .label("Show")
+                    .on_click(move |_, window, cx| {
+                        let _ = app.update(cx, |this, cx| {
+                            this.open_from_jarvis(open.clone(), OpenSource::Follow, window, cx)
+                        });
+                        let _ = note.update(cx, |n, cx| n.dismiss(window, cx));
+                    })
+            })
+            // `action` keeps it up; it goes by itself like the others.
+            .autohide(true);
+        window.push_notification(toast, cx);
+    }
+
+    /// `open` is on screen now (this host, project and view).
+    fn shows(&self, open: &OpenProject, cx: &App) -> bool {
+        let here = self.target_choice().map(|c| c.presence_key());
+        let overlay = self.settings.is_some() || self.feedback_open;
+        let Some(ws) = self
+            .workspace()
+            .filter(|_| !overlay && matches!(self.link, Link::Up))
+        else {
+            return false;
+        };
+        let ws = ws.read(cx);
+        let mut now = ws.showing(cx);
+        now.host = here.as_deref();
+        follow_rules::already_shown(open, &now)
     }
 
     /// Open project `req.project` on this host (by name or id), then its
     /// session `req.session` or a new session (`--project`, Jarvis).
-    fn open_requested(&mut self, req: OpenProject, window: &mut Window, cx: &mut Context<Self>) {
+    fn open_requested(
+        &mut self,
+        req: OpenProject,
+        source: OpenSource,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         let Some(backend) = self.backend.clone() else {
-            self.pending_open = Some(req);
+            self.pending_open = Some((req, source));
             return;
         };
         log::info!("opening project {:?} ({req:?})", req.project);
@@ -2140,7 +2258,7 @@ impl VibeApp {
                 let picked = projects
                     .and_then(|ps| crate::logic::jarvis::pick_project(&ps, &req.project).cloned());
                 match picked {
-                    Ok(p) => this.open_picked(p, req, window, cx),
+                    Ok(p) => this.open_picked(p, req, source, window, cx),
                     Err(e) => window.push_notification(
                         Notification::error(e).title("Could not open project"),
                         cx,
@@ -2156,6 +2274,7 @@ impl VibeApp {
         &mut self,
         p: ProjectInfo,
         req: OpenProject,
+        source: OpenSource,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
@@ -2169,14 +2288,22 @@ impl VibeApp {
         }
         if let Screen::Workspace(ws) = &self.screen {
             ws.update(cx, |ws, cx| {
-                if let Some(id) = req.session {
-                    ws.reveal_session(id, cx);
+                if let Some(id) = req.plan_thread {
+                    ws.show_plan_thread(id, cx);
+                } else if let Some(id) = req.session {
+                    if req.session_plan {
+                        ws.reveal_session_plan(id, cx);
+                    } else {
+                        ws.reveal_session(id, cx);
+                    }
                 } else if req.new_session {
                     ws.start_session(req.prompt, cx);
                 }
             });
         }
-        window.activate_window();
+        if source.raises_window() {
+            window.activate_window();
+        }
         cx.notify();
     }
 
@@ -2592,9 +2719,9 @@ impl Render for VibeApp {
         // A project to open, once connected (needs the window: here).
         if matches!(self.link, Link::Up)
             && self.backend.is_some()
-            && let Some(req) = self.pending_open.take()
+            && let Some((req, source)) = self.pending_open.take()
         {
-            self.open_requested(req, window, cx);
+            self.open_requested(req, source, window, cx);
         }
         if window.focused(cx).is_none() {
             // Keep key bindings alive: they dispatch from the focused element.

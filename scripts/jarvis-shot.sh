@@ -3,8 +3,9 @@
 # the Jarvis tray app headless with the fake claude
 # (apps/vibe-jarvis/tests/fake-claude-jarvis.py, which really calls the
 # vibe-jarvis MCP tools), two typed questions, then the GUI with the panel
-# open on its Conversation, Voice, Ears and Debug log tabs, and "Open panel"
-# from a second vibe-jarvis. The voice is the real Kokoro engine (from your
+# open on its Conversation, Voice, Ears and Debug log tabs, "Open panel"
+# from a second vibe-jarvis, and the GUI following Jarvis (a session he
+# starts shown; a notice with Show while the user is busy). The voice is the real Kokoro engine (from your
 # voice models folder: downloaded there once if missing); with no sound
 # card the panel shows it can't speak and answers are toasts.
 #
@@ -148,5 +149,19 @@ sleep 1
 "$BIN/vibe-jarvis" >/dev/null 2>&1 </dev/null || true
 sleep "$WAIT"
 shot 07-open-panel-from-the-tray.png
+click "$BUTTON_X" 21              # close
+# The GUI follows Jarvis: no input here for over 10 s, so it switches to
+# the session he starts (08); right after a click, a notice instead (09).
+sleep 11
+"$BIN/vibe-jarvis" ask 'tool start_session {"project": "demo", "prompt": "say hi"}' 2>/dev/null || true
+sleep "$WAIT"
+shot 08-followed-a-new-session.png
+click 800 500
+"$BIN/vibe-jarvis" ask 'tool start_plan {"project": "demo"}' 2>/dev/null || true
+sleep 1
+shot 09-follow-notice-while-busy.png
+click "${JARVIS_SHOT_SHOW_X:-1525}" "${JARVIS_SHOT_SHOW_Y:-95}"   # the notice's Show
+sleep "$WAIT"
+shot 10-shown-from-the-notice.png
 echo "jarvis-shot: jarvis log tail:"
 tail -20 "$TMP/jarvis.log"

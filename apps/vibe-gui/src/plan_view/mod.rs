@@ -465,6 +465,16 @@ impl PlanView {
 
     /// Show Plan thread `id`: its chat in the middle, its drafts on the
     /// right.
+    /// Select Plan thread `id` (Jarvis started or talked to it).
+    pub fn select(&mut self, id: String, cx: &mut Context<Self>) {
+        self.select_thread(id, cx);
+    }
+
+    /// The selected Plan thread's id.
+    pub fn selected_thread(&self) -> Option<&str> {
+        self.selected.as_deref()
+    }
+
     fn select_thread(&mut self, id: String, cx: &mut Context<Self>) {
         if self.selected.as_deref() != Some(id.as_str()) {
             self.editor = None;
