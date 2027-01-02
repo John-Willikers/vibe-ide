@@ -54,7 +54,11 @@ toasts.
   meanwhile. Only the gate pins an answer to a prompt: a `request_id` /
   `as_message` in Claude's own call is dropped (`actions::PIN_KEYS`), so
   an everyday answer always goes through the risky re-check. Spoken lines
-  (the ears) reach the gate like typed ones, so "do it" works out loud.
+  (the ears) reach the gate like typed ones, so "do it" works out loud;
+  the user's lines the ears take themselves (a dismiss, a hold phrase, a
+  line for someone else, "Say again?") count as words that aren't "do
+  it", and a dismiss ("we're good", "that's all") drops every read-back
+  waiting (Debug log: "dismissed: dropped N read-back(s)…").
   Right after he speaks up about a prompt waiting, the brain's context
   has a "You last spoke up" line naming the session (and the context
   lists the permission prompts waiting), so "yeah, allow it" answers it
@@ -204,8 +208,9 @@ toasts.
   Jarvis" / "thanks Jarvis"): a soft chime, nothing said; when the brain
   ends its reply with `<end/>` (the system prompt: when the request is
   handled and nothing's pending; the app ignores it while his spoken
-  answer ends in a question or a Fable / retry yes is pending, logging
-  "the brain would end the conversation, but …"); after
+  answer ends in a question, a read-back waits for "do it" or a Fable /
+  retry yes is pending, logging "the brain would end the conversation,
+  but …"); after
   `conversation_idle_secs` (20 by default, in `jarvis.json`'s `ears`)
   without a word from the user once he's done talking (only the user's
   voice counts: other voices, the TV, don't hold it open; the spell

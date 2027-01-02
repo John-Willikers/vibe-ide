@@ -231,6 +231,19 @@ impl Gate {
             .max()
     }
 
+    /// Drop every read-back waiting for "do it" (the user dismissed him);
+    /// how many there were.
+    pub fn cancel_all(&self) -> usize {
+        let mut s = self.lock();
+        let n = s
+            .pending
+            .values()
+            .filter(|p| p.at.elapsed() < CONFIRM_TTL)
+            .count();
+        s.pending.clear();
+        n
+    }
+
     /// The calls waiting for "do it".
     pub fn pending(&self) -> Vec<Pending> {
         self.lock().pending.values().cloned().collect()

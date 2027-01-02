@@ -786,3 +786,37 @@ async fn his_talk_ends_a_line_and_is_never_part_of_it() {
         .count();
     assert_eq!(lines, 2, "{:#?}", r.ears_log());
 }
+
+#[tokio::test]
+async fn a_do_it_read_back_keeps_it_open_and_a_dismiss_drops_it() {
+    let (r, e) = fake_rig(false).await;
+    e.will_hear("A jarvis what's running", 0.8);
+    r.mic.play(&wake(USER_HZ));
+    r.wait_said(Who::Jarvis, "You asked: What's running").await;
+    // A risky action read back, waiting for "do it".
+    let id = r
+        .jarvis
+        .gate
+        .hold("merge", serde_json::json!({}), "Merge the parser branch");
+    // A line for someone else is the user's words, but no "do it".
+    say(&r, &e, "Hold on babe").await;
+    r.wait_log("ignored: talking to someone else").await;
+    let refused = r.jarvis.gate.confirm(&id).unwrap_err();
+    assert!(refused.contains("not \"do it\""), "{refused}");
+    // The brain would end it: the read-back is still pending.
+    say(&r, &e, "End Done boss.").await;
+    r.wait_log("the brain would end the conversation, but a \"do it\" is pending")
+        .await;
+    assert!(in_conv(&r));
+    // "We're good": closed, and the read-back is dropped.
+    say(&r, &e, "We're good").await;
+    r.wait_log("conversation closed: dismissed").await;
+    assert!(r.jarvis.gate.pending().is_empty());
+    let log = r.jarvis.hub.panel().debug;
+    assert!(
+        log.iter().any(|d| d
+            .text
+            .contains("dropped 1 read-back(s) waiting for \"do it\"")),
+        "{log:#?}"
+    );
+}

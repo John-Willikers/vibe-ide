@@ -350,8 +350,11 @@ impl Jarvis {
             return;
         };
         let users = self.users_line(&ears, &u);
-        if users {
-            self.act(&ears, &u).await;
+        if users && !self.act(&ears, &u).await {
+            // The user's words, taken here (a dismiss, a hold phrase, a
+            // line for someone else, "Say again?"): they confirm nothing
+            // the brain read back.
+            self.swallowed(&u.text);
         }
         // In a conversation a line of the user's ends listening on (the
         // quiet spell counted again once he's done talking); anyone else's
@@ -373,6 +376,7 @@ impl Jarvis {
         // Heard just before a dismiss, a mute or the brain's end.
         if u.trigger == Trigger::Conversation && !ears.control.in_conversation() {
             log("ignored: the conversation closed", &u.text);
+            self.swallowed(&u.text);
             return false;
         }
         // Only the user: other voices (someone in the room, the TV) are
@@ -418,8 +422,9 @@ impl Jarvis {
         }
     }
 
-    /// A line of the user's: what to do about it.
-    async fn act(self: &Arc<Self>, ears: &Arc<Ears>, u: &Utterance) {
+    /// A line of the user's: what to do about it. True when the brain
+    /// heard it (else the words were taken here).
+    async fn act(self: &Arc<Self>, ears: &Arc<Ears>, u: &Utterance) -> bool {
         let log = |text: &str, detail: &str| self.hub.debug(DebugKind::Ears, text, detail);
         let in_conv = u.trigger == Trigger::Conversation || ears.control.in_conversation();
         // A call: the wake word or the hotkey (it opens a conversation).
@@ -428,7 +433,7 @@ impl Jarvis {
         // "Later Jarvis", "thanks Jarvis": the end of the conversation.
         if in_conv && phrases::sign_off(&u.text) {
             self.obey(phrases::Command::Dismiss, &u.text);
-            return;
+            return false;
         }
         let (text, vocative) = phrases::strip_wake(&u.text);
         // About him ("I told Jarvis to go quiet"), or to someone else
@@ -438,19 +443,19 @@ impl Jarvis {
             Some(addressee::Verdict::AboutMe) => {
                 log("talking to me? about me, by the rules", "");
                 log("ignored: talking about me, not to me", &text);
-                return;
+                return false;
             }
             Some(addressee::Verdict::Others) => {
                 log("talking to me? to someone else, by the rules", "");
                 log("ignored: talking to someone else", &text);
-                return;
+                return false;
             }
             _ => {}
         }
         // Dismissed, muted, stopped: at once, no questions asked.
         if let Some(c) = phrases::command(&text) {
             self.obey(c, &text);
-            return;
+            return false;
         }
         // "Not right now" / "what you got?" after he spoke up: at once too.
         if let Some(reply) = self.on_hold_phrase(&text) {
@@ -459,7 +464,7 @@ impl Jarvis {
             if !reply.is_empty() {
                 self.hub.jarvis_said(&reply);
             }
-            return;
+            return false;
         }
         if text.is_empty() {
             if matches!(u.trigger, Trigger::Wake(_)) {
@@ -468,7 +473,7 @@ impl Jarvis {
                 self.hub.jarvis_said("Yes, boss?");
                 self.follow_up();
             }
-            return;
+            return false;
         }
         // Never a guess: a mumble gets "Say again?".
         if let Some(c) = u.confidence
@@ -485,7 +490,7 @@ impl Jarvis {
                 self.open_conversation(u);
             }
             self.say_again();
-            return;
+            return false;
         }
         // Talking to him, or about him?
         let verdict = match rules {
@@ -530,11 +535,11 @@ impl Jarvis {
         match verdict {
             addressee::Verdict::AboutMe => {
                 log("ignored: talking about me, not to me", &text);
-                return;
+                return false;
             }
             addressee::Verdict::Others => {
                 log("ignored: talking to someone else", &text);
-                return;
+                return false;
             }
             addressee::Verdict::Unclear => {
                 log("unclear: asking again", &text);
@@ -542,7 +547,7 @@ impl Jarvis {
                     self.open_conversation(u);
                 }
                 self.say_again();
-                return;
+                return false;
             }
             addressee::Verdict::ToMe => {}
         }
@@ -551,7 +556,7 @@ impl Jarvis {
         let _turn = ears.turn_lock.lock().await;
         if u.trigger == Trigger::Conversation && !ears.control.in_conversation() {
             log("ignored: the conversation closed", &text);
-            return;
+            return false;
         }
         log("accepted", &text);
         self.open_conversation(u);
@@ -571,11 +576,23 @@ impl Jarvis {
             // the answer.
             self.follow_up();
         }
+        true
     }
 
-    /// Something the user still has to answer: he asked a question, or a
-    /// yes is pending (a Fable offer, a retry). `None`: nothing.
+    /// The user's words didn't go to the brain: the gate hears them, and
+    /// they answer no read-back ("do it" has to be the words after it).
+    fn swallowed(&self, text: &str) {
+        self.gate.heard(text);
+        self.gate.spend();
+    }
+
+    /// Something the user still has to answer: he asked a question, a
+    /// risky action waits for "do it", or a yes is pending (a Fable offer,
+    /// a retry). `None`: nothing.
     fn pending_question(&self) -> Option<&'static str> {
+        if self.gate.latest_hold().is_some() {
+            return Some("a \"do it\" is pending");
+        }
         if self.jobs.pending().is_some() {
             return Some("a yes is pending");
         }
@@ -744,6 +761,15 @@ impl Jarvis {
                 // with a soft chime, nothing said.
                 self.hub.stop_speaking();
                 ears.control.cancel_follow_up();
+                // "We're good": whatever was read back won't be done.
+                let dropped = self.gate.cancel_all();
+                if dropped > 0 {
+                    self.hub.debug(
+                        DebugKind::Action,
+                        &format!("dismissed: dropped {dropped} read-back(s) waiting for \"do it\""),
+                        text,
+                    );
+                }
                 if self.close_conversation(Close::Dismissed) {
                     self.hub.chime();
                 }
