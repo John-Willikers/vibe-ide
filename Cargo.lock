@@ -10173,10 +10173,12 @@ version = "0.1.0"
 dependencies = [
  "anyhow",
  "async-channel",
+ "base64 0.22.1",
  "clap",
  "cpal",
  "dirs 7.0.0",
  "env_logger",
+ "image",
  "jiff 1.1.1",
  "libc",
  "log",
@@ -10193,6 +10195,7 @@ dependencies = [
  "vibe-transport",
  "vibe-voice",
  "vibed",
+ "windows 0.61.3",
  "windows-sys 0.61.2",
 ]
 

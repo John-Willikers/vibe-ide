@@ -121,6 +121,8 @@ pub fn registry() -> Vec<ToolSpec> {
     tools.extend(crate::dispatch::specs());
     // Window control on the Windows PC (list_windows, window).
     tools.extend(crate::desktop::specs());
+    // Computer use on the Windows PC (screenshot, click, type, keys...).
+    tools.extend(crate::computer::specs());
     // The write tools, after the read-only ones.
     tools.extend(crate::actions::specs());
     tools
@@ -132,8 +134,8 @@ pub fn names() -> Vec<String> {
 }
 
 /// The tools a background job gets: the read-only ones but `escalate` (a
-/// job never acts, nor hands itself on) and `list_windows` (the user's
-/// desktop is for the user's own turns).
+/// job never acts, nor hands itself on), `list_windows` and `screenshot`
+/// (the user's desktop and screen are for the user's own turns).
 pub fn job_registry() -> Vec<ToolSpec> {
     registry()
         .into_iter()
@@ -142,6 +144,7 @@ pub fn job_registry() -> Vec<ToolSpec> {
             t.read_only
                 && t.name != crate::escalate::ESCALATE
                 && t.name != crate::desktop::LIST_WINDOWS
+                && t.name != crate::computer::SCREENSHOT
         })
         .collect()
 }
@@ -694,15 +697,27 @@ mod tests {
                 crate::plan::READ_PLAN,
                 crate::dispatch::LIST_ISSUES,
                 crate::desktop::LIST_WINDOWS,
+                crate::computer::SCREENSHOT,
             ]
         );
-        // Jobs get every read-only tool but escalate and list_windows (no
-        // write tools: no window either).
+        // Jobs get every read-only tool but escalate, list_windows and
+        // screenshot (no write tools: no window, no input either).
         let mut for_jobs = read_only.clone();
-        for_jobs.retain(|n| n != crate::escalate::ESCALATE && n != crate::desktop::LIST_WINDOWS);
+        for_jobs.retain(|n| {
+            n != crate::escalate::ESCALATE
+                && n != crate::desktop::LIST_WINDOWS
+                && n != crate::computer::SCREENSHOT
+        });
         assert_eq!(job_names(), for_jobs);
         assert!(!job_names().iter().any(|n| n == crate::desktop::WINDOW));
         assert!(names().iter().any(|n| n == crate::desktop::WINDOW));
+        for t in crate::computer::INPUT_TOOLS
+            .iter()
+            .chain([&crate::computer::SCREENSHOT])
+        {
+            assert!(!job_names().iter().any(|n| n == t), "{t}");
+            assert!(names().iter().any(|n| n == t), "{t}");
+        }
         for t in &tools {
             assert_eq!(
                 t.read_only,

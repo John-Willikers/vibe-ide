@@ -349,8 +349,10 @@ impl Jarvis {
                 EarsEvent::Barge { phrase, .. } => {
                     // Cut him off at once; "hold up" / "Jarvis, stop" then
                     // listen for what the user wants (a wake phrase, or
-                    // plain talk, is already being heard).
+                    // plain talk, is already being heard). The user cutting
+                    // in stops a computer-use run too.
                     self.hub.stop_speaking();
+                    self.stop_computer("the user cut in");
                     if phrase.is_some_and(|p| !p.wakes()) {
                         self.follow_up();
                     }
@@ -823,6 +825,7 @@ impl Jarvis {
                 // Stop at once, drop the question; a conversation ends
                 // with a soft chime, nothing said.
                 self.hub.stop_speaking();
+                self.stop_computer("the user dismissed me");
                 ears.control.cancel_follow_up();
                 // "We're good": whatever was read back won't be done.
                 let dropped = self.gate.cancel_all();
@@ -839,10 +842,12 @@ impl Jarvis {
             }
             Command::Stop => {
                 self.hub.stop_speaking();
+                self.stop_computer("the user said stop");
                 self.follow_up();
             }
             Command::Quiet(minutes) => {
                 self.hub.stop_speaking();
+                self.stop_computer("the user told me to go quiet");
                 ears.control.cancel_follow_up();
                 self.mute(minutes);
                 let until = self.hub.status().ears.muted_until_ms;

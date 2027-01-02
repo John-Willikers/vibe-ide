@@ -159,6 +159,7 @@ pub fn specs() -> Vec<ToolSpec> {
 pub fn is_action(name: &str) -> bool {
     specs().iter().any(|t| t.name == name)
         || name == crate::desktop::WINDOW
+        || crate::computer::is_input(name)
         || crate::plan::is_plan_action(name)
         || crate::dispatch::is_dispatch_action(name)
 }
@@ -264,6 +265,7 @@ pub fn classify(pool: &HostPool, name: &str, args: &Value) -> (Tier, Option<Stri
     match name {
         n if crate::plan::is_plan_action(n) => crate::plan::classify(n, args),
         n if crate::dispatch::is_dispatch_action(n) => crate::dispatch::classify(n, args),
+        n if crate::computer::is_input(n) => crate::computer::classify(n, args),
         END_SESSION => risky("it ends the session"),
         DISCARD_BRANCH => risky("it deletes the branch and its unmerged work"),
         MERGE => risky("it merges into the base branch"),
@@ -313,6 +315,10 @@ pub async fn prepare(
     }
     if crate::dispatch::is_dispatch_action(name) {
         let (exact, text) = crate::dispatch::prepare(pool, name, args).await?;
+        return Ok((exact, format!("{text} (risky: {why})")));
+    }
+    if crate::computer::is_input(name) {
+        let (exact, text) = crate::computer::prepare(hands.computer, name, args)?;
         return Ok((exact, format!("{text} (risky: {why})")));
     }
     let mut exact = args.clone();
@@ -406,6 +412,8 @@ pub struct Hands<'a> {
     pub gists: &'a crate::gists::GistStore,
     /// The authorizer's Haiku check ([`crate::authorize`]).
     pub haiku: &'a crate::authorize::Haiku,
+    /// Computer use on the PC ([`crate::computer`]).
+    pub computer: &'a Arc<crate::computer::Computer>,
 }
 
 /// Write tool `name(args)` from Claude, through the gate: everyday ones
@@ -669,8 +677,32 @@ pub fn action_of(
                 per_child: arg(exact, "mode") == Some("per_child"),
             },
         ),
-        // A risky tool no rule knows (the desktop's): the Haiku check
-        // decides, from the user's words and its read-back.
+        // Computer use sending a message: the text that goes (all of it,
+        // what's typed and not sent yet) and who it goes to.
+        n if crate::computer::is_input(n)
+            && crate::computer::classify(n, exact).1.as_deref() == Some(crate::computer::SENDS) =>
+        {
+            let mut text = hands.computer.typed();
+            if n == crate::computer::TYPE_TEXT {
+                text.push_str(arg(exact, "text").unwrap_or_default());
+            }
+            let on = hands
+                .computer
+                .last_shot()
+                .map(|s| s.what)
+                .unwrap_or_default();
+            let intent = arg(exact, "intent").unwrap_or_default();
+            (
+                Family::Send,
+                Target::Message {
+                    text,
+                    to: crate::authorize::names_of(&[intent, &on]),
+                },
+            )
+        }
+        // A risky tool no rule knows (another computer-use step): the
+        // Haiku check decides, from the user's words and its (escaped)
+        // read-back.
         _ => (Family::Other, crate::authorize::Target::None),
     };
     crate::authorize::Action {
@@ -697,6 +729,13 @@ pub async fn run_with(
             open_gui(pool, hands.hub, hands.gui, args).await
         } else if name == crate::desktop::WINDOW {
             crate::desktop::window(Arc::clone(hands.windows), hands.hub, args).await
+        } else if crate::computer::is_input(name) {
+            let ctx = crate::computer::Ctx {
+                computer: hands.computer,
+                windows: hands.windows,
+                hub: hands.hub,
+            };
+            crate::computer::run(&ctx, name, args).await
         } else if crate::plan::is_plan_action(name) {
             crate::plan::run(pool, hands.plans, name, args).await
         } else if crate::dispatch::is_dispatch_action(name) {

@@ -13,7 +13,7 @@ use std::path::PathBuf;
 
 use serde_json::{Value, json};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
-use vibe_client::jarvis::{Event, Link, Request};
+use vibe_client::jarvis::{Event, Link, Request, ToolImage};
 
 use crate::brain::MCP_SERVER;
 
@@ -30,9 +30,16 @@ pub fn error(id: Value, code: i64, message: &str) -> Value {
     json!({"jsonrpc": "2.0", "id": id, "error": {"code": code, "message": message}})
 }
 
-/// A tool result for Claude.
-pub fn tool_result(text: &str, is_error: bool) -> Value {
-    json!({"content": [{"type": "text", "text": text}], "isError": is_error})
+/// A tool result for Claude: the text, then any images (MCP image
+/// content: a screenshot).
+pub fn tool_result(text: &str, is_error: bool, images: &[ToolImage]) -> Value {
+    let mut content = vec![json!({"type": "text", "text": text})];
+    content.extend(
+        images
+            .iter()
+            .map(|i| json!({"type": "image", "data": i.data, "mimeType": i.mime_type})),
+    );
+    json!({"content": content, "isError": is_error})
 }
 
 /// The server: answers JSON-RPC, forwarding tool calls to the app.
@@ -122,15 +129,15 @@ impl Server {
                     Value::Null => json!({}),
                     v => v.clone(),
                 };
-                let (text, is_error) = self.forward(&name, args).await;
-                ok(id, tool_result(&text, is_error))
+                let (text, is_error, images) = self.forward(&name, args).await;
+                ok(id, tool_result(&text, is_error, &images))
             }
             other => error(id, -32601, &format!("method not found: {other}")),
         })
     }
 
     /// Ask the app to run the tool (connecting, or reconnecting once).
-    async fn forward(&mut self, name: &str, args: Value) -> (String, bool) {
+    async fn forward(&mut self, name: &str, args: Value) -> (String, bool, Vec<ToolImage>) {
         for attempt in 0..2 {
             if self.link.is_none() {
                 match Link::connect(&self.endpoint).await {
@@ -139,6 +146,7 @@ impl Server {
                         return (
                             format!("Jarvis isn't running ({}: {e})", self.endpoint.display()),
                             true,
+                            Vec::new(),
                         );
                     }
                 }
@@ -160,7 +168,8 @@ impl Server {
                             id: got,
                             text,
                             is_error,
-                        })) if got == id => return (text, is_error),
+                            images,
+                        })) if got == id => return (text, is_error, images),
                         Ok(Some(_)) => continue,
                         Ok(None) | Err(_) => break,
                     }
@@ -169,7 +178,11 @@ impl Server {
             self.link = None;
             log::warn!("mcp: the pipe to Jarvis broke (attempt {attempt})");
         }
-        ("Lost the connection to Jarvis mid-call.".into(), true)
+        (
+            "Lost the connection to Jarvis mid-call.".into(),
+            true,
+            Vec::new(),
+        )
     }
 }
 

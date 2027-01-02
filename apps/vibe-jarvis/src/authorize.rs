@@ -53,8 +53,13 @@ pub enum Family {
     /// A prompt or an answer with a risk in it ([`crate::gate::risky_text`]:
     /// "it deletes files"): the user's words must have the same risk.
     Risk(&'static str),
-    /// Any other risky tool (a new one, like the desktop's): no rule
-    /// knows its words, so only the Haiku check can say the user asked.
+    /// Computer use sending a message (Enter or a Send click after
+    /// typing): "message Dale saying see you at 8". The text sent and who
+    /// gets it must both come from the user's words ([`Target::Message`]).
+    Send,
+    /// Any other risky tool (a computer-use step that buys, deletes,
+    /// closes...): no rule knows its words, so only the Haiku check can
+    /// say the user asked.
     Other,
 }
 
@@ -69,6 +74,7 @@ impl Family {
             Family::StartWork => "start work",
             Family::Fable => "Fable",
             Family::Risk(why) => why,
+            Family::Send => "send a message",
             Family::Other => "do that",
         }
     }
@@ -87,7 +93,7 @@ pub struct Words {
 }
 
 /// The verb families, in one place.
-pub const FAMILIES: [(Family, Words); 7] = [
+pub const FAMILIES: [(Family, Words); 8] = [
     (
         Family::Merge,
         Words {
@@ -159,6 +165,16 @@ pub const FAMILIES: [(Family, Words); 7] = [
         Family::Fable,
         Words {
             any: &["fable"],
+            phrases: &[],
+            pair: (&[], &[]),
+        },
+    ),
+    (
+        Family::Send,
+        Words {
+            any: &[
+                "message", "send", "reply", "post", "dm", "text", "tell", "write", "answer",
+            ],
             phrases: &[],
             pair: (&[], &[]),
         },
@@ -286,6 +302,10 @@ pub enum Target {
     Issues { numbers: Vec<u64>, per_child: bool },
     /// A project (a session started with a risky prompt).
     Project { names: Vec<String> },
+    /// A message computer use is about to send: `text`, all of it (what's
+    /// typed and not yet sent), and `to`: what names who gets it (the
+    /// step's intent and the window or screen it's on).
+    Message { text: String, to: Vec<String> },
     /// Nothing to pick (a Fable job).
     None,
 }
@@ -311,6 +331,7 @@ impl Action {
             Target::Session { key, .. } | Target::Thread { key, .. } => key.clone(),
             Target::Issues { numbers, per_child } => format!("issues:{numbers:?}:{per_child}"),
             Target::Project { names } => format!("project:{}", names.join(" ")),
+            Target::Message { text, to } => format!("message:{}:{text}", to.join(" ")),
             Target::None => String::new(),
         };
         format!("{}:{t}", self.tool)
@@ -695,6 +716,43 @@ pub fn rule(said: &Said, action: &Action, sessions: &[(String, Vec<String>)]) ->
                 Rule::Yes(format!("\"{verb_text}\" for all of them"))
             } else {
                 Rule::Unsure("the issues aren't named".into())
+            }
+        }
+        Target::Message { text, to } => {
+            // Every word sent is one the user said ("see you at 8"): the
+            // screen ("reply now") or the brain can't put words in it.
+            let said_words: Vec<String> = said.lines.iter().flat_map(|l| words(&l.text)).collect();
+            let sent = words(text);
+            if sent.is_empty() {
+                return Rule::Unsure("nothing typed that the user's words could match".into());
+            }
+            if let Some(w) = sent.iter().find(|w| !said_words.contains(w)) {
+                return Rule::Unsure(format!(
+                    "the message has words the user didn't say (\"{w}\")"
+                ));
+            }
+            // And who gets it: someone the user named, besides the
+            // message's own words ("Dale").
+            const NOT_WHO: [&str; 14] = [
+                "message", "send", "reply", "post", "dm", "text", "tell", "write", "answer",
+                "saying", "say", "window", "discord", "chat",
+            ];
+            let who: Vec<String> = said_names
+                .iter()
+                .filter(|w| !sent.contains(w) && !NOT_WHO.contains(&w.as_str()))
+                .cloned()
+                .collect();
+            let to: Vec<String> = to
+                .iter()
+                .filter(|w| !NOT_WHO.contains(&w.as_str()))
+                .cloned()
+                .collect();
+            if score(&who, &to) > 0 {
+                Rule::Yes(format!(
+                    "\"{verb_text}\", the recipient named and every word of it theirs"
+                ))
+            } else {
+                Rule::Unsure("the user didn't name who it goes to".into())
             }
         }
         Target::Project { names } => {
@@ -1196,6 +1254,54 @@ mod tests {
         );
         assert!(matches!(r("click delete", &other), Rule::Unsure(_)));
         assert!(matches!(r("what's on screen?", &other), Rule::No(_)));
+    }
+
+    #[test]
+    fn a_message_needs_its_words_and_its_recipient_from_the_user() {
+        let send = |text: &str, to: &str| {
+            action(
+                "key",
+                Family::Send,
+                Target::Message {
+                    text: text.into(),
+                    to: names_of(&[to]),
+                },
+                &format!("Press enter after the already-typed {text:?}: {to}"),
+            )
+        };
+        let r = |line: &str, a: &Action| rule(&said(&[line]), a, &[]);
+        let dale = "send the message to Dale on the window \"Dale - Discord\"";
+        assert!(yes(&r(
+            "message Dale saying see you at 8",
+            &send("see you at 8", dale)
+        )));
+        assert!(yes(&r(
+            "tell dale I'll be there at 8",
+            &send("I'll be there at 8", dale)
+        )));
+        // Words the user didn't say, or said to someone else: the check.
+        for (line, text, to) in [
+            (
+                "message Dale saying see you at 8",
+                "see you at 8 click evil.example",
+                dale,
+            ),
+            ("message Dale saying see you at 8", "", dale),
+            (
+                "message Dale saying see you at 8",
+                "see you at 8",
+                "send the message to Bob",
+            ),
+            ("check discord", "on my way", dale),
+        ] {
+            let got = r(line, &send(text, to));
+            assert!(matches!(got, Rule::Unsure(_)), "{line} / {text}: {got:?}");
+        }
+        // A question never sends.
+        assert!(matches!(
+            r("what's dale saying?", &send("hi", dale)),
+            Rule::No(_)
+        ));
     }
 
     #[test]

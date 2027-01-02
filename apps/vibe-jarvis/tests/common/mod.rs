@@ -266,12 +266,15 @@ pub fn app_config(
         windows: Arc::new(vibe_jarvis::desktop::Unsupported),
         // The fake claude's authorizer: AUTHORIZED only when the user's
         // words have HAIKU-YES in them (HAIKU-FAIL: an error). Slow
-        // machines get longer than the real 3 s.
+        // machines get longer than the real 8 s.
         authorize: vibe_jarvis::authorize::HaikuConfig {
             timeout: Duration::from_secs(20),
             extra_args: vec![format!("--fake-state={}", state.display())],
             ..vibe_jarvis::authorize::HaikuConfig::new(tmp.join("authorize"))
         },
+        // No real screen either (tests/computer.rs sets a fake one).
+        screen: Arc::new(vibe_jarvis::computer::Unsupported),
+        computer: Default::default(),
     }
 }
 

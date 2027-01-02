@@ -33,7 +33,9 @@
 //!   host a project is on; [`plan`]: Plan mode by voice (the current
 //!   Plan thread, its drafts published when asked for); [`dispatch`]:
 //!   starting work on issues on the host with room; [`desktop`]: window control on
-//!   Windows (minimize Discord, bring up Vibe IDE); [`mcp`]: the `vibe-jarvis mcp` server Claude
+//!   Windows (minimize Discord, bring up Vibe IDE); [`computer`]: computer
+//!   use on Windows (screenshots, click, type, keys; the panic stop);
+//!   [`mcp`]: the `vibe-jarvis mcp` server Claude
 //!   starts, which calls them over the pipe; [`follow`]: the GUIs
 //!   showing what the write tools started (never raising the window);
 //! - [`tray`]: the Windows tray icon, menu and Ask box;
@@ -52,6 +54,7 @@ pub mod autostart;
 pub mod background;
 pub mod brain;
 pub mod claude_check;
+pub mod computer;
 pub mod context;
 pub mod desktop;
 pub mod dispatch;

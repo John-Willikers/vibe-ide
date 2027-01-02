@@ -413,6 +413,13 @@ pub fn in_game_dir(w: &WindowInfo) -> bool {
     GAME_DIRS.iter().any(|d| path.contains(d))
 }
 
+/// Whether `w` may be a game: not a known app ([`known_app`]), and full
+/// screen (or borderless), installed in a game folder ([`in_game_dir`])
+/// or a Godot game window.
+pub fn may_be_game(w: &WindowInfo) -> bool {
+    !known_app(w) && (w.fullscreen || in_game_dir(w) || godot_game(w))
+}
+
 /// "The game": among `apps` (the z-order, top first) the windows that
 /// may be a game: not a known app ([`known_app`]), and full screen (or
 /// borderless), installed in a game folder ([`in_game_dir`]) or a Godot
@@ -423,7 +430,7 @@ pub fn find_game(apps: &[WindowInfo], action: Action) -> Option<WindowInfo> {
     let mut candidates: Vec<(usize, &WindowInfo)> = apps
         .iter()
         .enumerate()
-        .filter(|(_, w)| !known_app(w) && (w.fullscreen || in_game_dir(w) || godot_game(w)))
+        .filter(|(_, w)| may_be_game(w))
         .collect();
     candidates.sort_by_key(|(z, w)| {
         (

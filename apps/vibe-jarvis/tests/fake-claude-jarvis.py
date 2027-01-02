@@ -9,6 +9,7 @@ Each user message is `<context>...</context>\\n\\n<style>S</style>\\n<question>`
   tool NAME {json}   call NAME on the MCP server from --mcp-config (for
                      real: it starts `vibe-jarvis mcp`), show the tool_use
                      and tool_result, then answer "NAME said: <result>"
+                     (an image in the result shows as "[image MIME WxH]")
   tools A, B         call A then B (empty arguments), answer with both
   calls A {json} ;; B {json}
                      call A then B with those arguments, answer with both
@@ -252,7 +253,37 @@ class Mcp:
         if "error" in r:
             return r["error"]["message"], True
         res = r["result"]
-        return "".join(c.get("text", "") for c in res["content"]), res.get("isError", False)
+        text = "".join(c.get("text", "") for c in res["content"])
+        # An image block (a screenshot): "[image image/png 1280x720]".
+        for c in res["content"]:
+            if c.get("type") == "image":
+                text += f" [image {c.get('mimeType')} {image_size(c.get('data', ''))}]"
+        return text, res.get("isError", False)
+
+
+def image_size(b64):
+    """WxH of a base64 PNG or JPEG ("?" when it isn't one)."""
+    import base64
+    import struct
+    try:
+        raw = base64.b64decode(b64)
+    except Exception:
+        return "?"
+    if raw[:8] == b"\x89PNG\r\n\x1a\n":
+        w, h = struct.unpack(">II", raw[16:24])
+        return f"{w}x{h}"
+    if raw[:2] == b"\xff\xd8":
+        i = 2
+        while i + 9 < len(raw):
+            if raw[i] != 0xFF:
+                return "?"
+            marker = raw[i + 1]
+            size = struct.unpack(">H", raw[i + 2:i + 4])[0]
+            if marker in (0xC0, 0xC1, 0xC2):
+                h, w = struct.unpack(">HH", raw[i + 5:i + 9])
+                return f"{w}x{h}"
+            i += 2 + size
+    return "?"
 
 
 MCP = None
