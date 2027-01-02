@@ -486,6 +486,9 @@ mod tests {
             "yeah",
             "go ahead",
             "sure",
+            "You have my okay.",
+            "that's fine",
+            "go for it",
         ] {
             assert!(is_confirm_yes(yes), "{yes}");
         }
@@ -496,6 +499,8 @@ mod tests {
             "doing it",
             "no",
             "yeah but not that one",
+            "not okay",
+            "don't, wait",
             "",
         ] {
             assert!(!is_confirm_yes(no), "{no}");
