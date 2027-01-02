@@ -233,7 +233,12 @@ fn base_nid(hwnd: HWND) -> NOTIFYICONDATAW {
 /// The tooltip: the health's, and the voice's trouble.
 fn full_tip(s: &State) -> String {
     format!(
-        "{}{}{}",
+        "{}{}{}{}",
+        if vibe_client::target::is_dev_remote() {
+            "(dev) "
+        } else {
+            ""
+        },
         s.tip,
         crate::ui::voice_tip(s.voice),
         crate::ui::ears_tip(s.ears, s.muted_until_ms)
@@ -570,12 +575,14 @@ fn show_menu(hwnd: HWND) {
             item(MF_STRING, ID_INSTALL, "Install Claude Code…");
             item(MF_STRING, ID_RECHECK, "Check for Claude again");
         }
-        AppendMenuW(menu, MF_SEPARATOR, 0, std::ptr::null());
-        item(
-            MF_STRING | if autostart { MF_CHECKED } else { MF_UNCHECKED },
-            ID_AUTOSTART,
-            "Start with Windows",
-        );
+        if crate::autostart::supported() {
+            AppendMenuW(menu, MF_SEPARATOR, 0, std::ptr::null());
+            item(
+                MF_STRING | if autostart { MF_CHECKED } else { MF_UNCHECKED },
+                ID_AUTOSTART,
+                "Start with Windows",
+            );
+        }
         AppendMenuW(menu, MF_SEPARATOR, 0, std::ptr::null());
         item(MF_STRING, ID_QUIT, "Quit");
         let mut pt = POINT { x: 0, y: 0 };

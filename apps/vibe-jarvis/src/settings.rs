@@ -21,9 +21,11 @@ pub struct JarvisSettings {
     pub extra: serde_json::Map<String, serde_json::Value>,
 }
 
-/// `<config dir>/vibe-ide/jarvis.json`.
+/// `<config dir>/vibe-ide/jarvis.json` (`jarvis-dev.json` for a
+/// development build).
 pub fn default_path() -> Option<PathBuf> {
-    dirs::config_dir().map(|d| d.join("vibe-ide").join("jarvis.json"))
+    let name = format!("jarvis{}.json", vibe_client::target::dev_suffix());
+    dirs::config_dir().map(|d| d.join("vibe-ide").join(name))
 }
 
 impl JarvisSettings {

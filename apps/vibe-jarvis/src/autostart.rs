@@ -20,6 +20,13 @@ pub fn command_for(exe: &Path) -> String {
 /// Whether the toggle exists on this platform.
 pub const SUPPORTED: bool = cfg!(windows);
 
+/// Whether this copy offers the toggle: on Windows, and not for a
+/// development build (`--remote-dir .vibe-dev`), which must never take
+/// over the installed Jarvis's Run value.
+pub fn supported() -> bool {
+    SUPPORTED && !vibe_client::target::is_dev_remote()
+}
+
 /// Whether Jarvis starts with Windows (the value is there and names `exe`).
 pub fn is_enabled(exe: &Path) -> bool {
     imp::get().is_some_and(|v| v.eq_ignore_ascii_case(&command_for(exe)))

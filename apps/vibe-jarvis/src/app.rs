@@ -52,12 +52,13 @@ pub struct Config {
 pub const CLAUDE_ENV: &str = "VIBE_JARVIS_CLAUDE";
 
 /// The brain's folder: `%LOCALAPPDATA%\Vibe IDE\jarvis` on Windows
-/// (`~/.local/share/Vibe IDE/jarvis` on Linux).
+/// (`~/.local/share/Vibe IDE/jarvis` on Linux); `jarvis-dev` for a
+/// development build (`--remote-dir .vibe-dev`).
 pub fn default_work_dir() -> PathBuf {
     dirs::data_local_dir()
         .unwrap_or_else(std::env::temp_dir)
         .join("Vibe IDE")
-        .join("jarvis")
+        .join(format!("jarvis{}", vibe_client::target::dev_suffix()))
 }
 
 impl Config {
@@ -721,7 +722,7 @@ fn voice_report(hub: &Hub, r: VoiceReport) {
 /// Once, on the first run: start with Windows from now on (the tray
 /// menu turns it off). Elsewhere nothing.
 pub fn first_run(exe: &std::path::Path) {
-    if !crate::autostart::SUPPORTED {
+    if !crate::autostart::supported() {
         return;
     }
     let Some(path) = crate::settings::default_path() else {

@@ -28,7 +28,9 @@ struct Cli {
     #[arg(long, value_name = "PATH")]
     vibed: Option<PathBuf>,
     /// The folder under each host's home holding vibed (like the GUI's
-    /// --remote-dir). Default `.vibe`.
+    /// --remote-dir). Default `.vibe`. Any other (`.vibe-dev`) makes this a
+    /// development copy: its own pipe, folder, settings and log (`-dev`
+    /// names), and no "Start with Windows".
     #[arg(long, value_name = "NAME")]
     remote_dir: Option<String>,
 }
@@ -55,7 +57,8 @@ enum Cmd {
 fn main() -> ExitCode {
     let cli = Cli::parse();
     let mcp = matches!(cli.cmd, Some(Cmd::Mcp { .. }));
-    logging::init(cli.console || logging::console_requested(), mcp);
+    // Before the log: a development build (`--remote-dir .vibe-dev`) logs,
+    // listens and keeps its settings under `-dev` names.
     if let Some(d) = &cli.remote_dir {
         if !vibe_client::target::valid_remote_dir(d) {
             eprintln!("vibe-jarvis: --remote-dir must be a plain folder name like .vibe-dev");
@@ -64,6 +67,7 @@ fn main() -> ExitCode {
         // SAFETY: still single-threaded (no runtime yet).
         unsafe { std::env::set_var(vibe_client::target::REMOTE_DIR_ENV, d) };
     }
+    logging::init(cli.console || logging::console_requested(), mcp);
     let rt = match tokio::runtime::Builder::new_multi_thread()
         .worker_threads(2)
         .thread_name("vibe-jarvis")

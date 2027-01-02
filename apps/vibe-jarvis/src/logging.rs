@@ -22,6 +22,28 @@ pub fn log_file_path(name: &str) -> Option<PathBuf> {
     dirs::data_local_dir().map(|d| d.join("Vibe IDE").join("logs").join(name))
 }
 
+/// The log file's name: `vibe-jarvis.log` (the MCP server's
+/// `vibe-jarvis-mcp.log`), with `-dev` before `.log` for a development
+/// build (`--remote-dir .vibe-dev`).
+pub fn log_name(mcp: bool) -> String {
+    let dev = vibe_client::target::dev_suffix();
+    if mcp {
+        format!("vibe-jarvis-mcp{dev}.log")
+    } else {
+        format!("vibe-jarvis{dev}.log")
+    }
+}
+
+/// Env var set by Vibe IDE's Run (`vibe_launch::RUN_ENV`) for what it
+/// starts, and so for the Jarvis a Run-started `vibe-gui --with-jarvis`
+/// starts.
+pub const RUN_ENV: &str = "VIBE_RUN";
+
+/// Started under Vibe IDE's Run: log to stderr, which it shows.
+pub fn under_run() -> bool {
+    std::env::var_os(RUN_ENV).is_some_and(|v| v == "1")
+}
+
 /// Whether the command line or environment asks for the parent console.
 pub fn console_requested() -> bool {
     std::env::args_os().skip(1).any(|a| a == "--console")
@@ -43,7 +65,9 @@ pub fn rotate(path: &Path, limit: u64) -> std::io::Result<()> {
 /// Route output, then start env_logger. `mcp`: the tool server (stdout
 /// is the protocol).
 pub fn init(console: bool, mcp: bool) {
-    if cfg!(all(windows, not(debug_assertions))) {
+    // Under Run (`vibe-gui --with-jarvis` started by Vibe IDE's Run) the
+    // output is captured into the Run view: keep stderr.
+    if cfg!(all(windows, not(debug_assertions))) && (mcp || !under_run()) {
         #[cfg(windows)]
         redirect_windows(console, mcp);
     }
@@ -75,12 +99,8 @@ fn redirect_windows(console: bool, mcp: bool) {
             .open("CONOUT$")
             .ok()
     } else {
-        let name = if mcp {
-            "vibe-jarvis-mcp.log"
-        } else {
-            "vibe-jarvis.log"
-        };
-        log_file_path(name).and_then(|path| {
+        let name = log_name(mcp);
+        log_file_path(&name).and_then(|path| {
             std::fs::create_dir_all(path.parent()?).ok()?;
             let _ = rotate(&path, ROTATE_BYTES);
             std::fs::OpenOptions::new()

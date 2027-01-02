@@ -105,6 +105,21 @@ pub fn is_dev_remote() -> bool {
     remote_dir() != DEFAULT_REMOTE_DIR
 }
 
+/// What a development build ([`is_dev_remote`]) adds to the names of
+/// per-user things it must not share with the installed app (Jarvis's
+/// pipe, folder, settings and log): `-dev`, else nothing.
+pub fn dev_suffix() -> &'static str {
+    dev_suffix_for(&remote_dir())
+}
+
+fn dev_suffix_for(remote_dir: &str) -> &'static str {
+    if remote_dir == DEFAULT_REMOTE_DIR {
+        ""
+    } else {
+        "-dev"
+    }
+}
+
 /// Path of `vibed` on a remote host, relative to the remote shell's `~`.
 pub fn remote_vibed() -> String {
     format!("~/{}/bin/vibed", remote_dir())
@@ -211,6 +226,13 @@ pub fn remote_attach_argv_with(ssh: &OsStr, host: &str) -> Vec<OsString> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_a_dev_remote_dir_gets_the_dev_suffix() {
+        assert_eq!(dev_suffix_for(".vibe"), "");
+        assert_eq!(dev_suffix_for(".vibe-dev"), "-dev");
+        assert_eq!(dev_suffix_for(".vibe-test"), "-dev");
+    }
 
     #[test]
     fn remote_dir_names_are_plain() {

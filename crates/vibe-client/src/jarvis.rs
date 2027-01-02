@@ -26,7 +26,9 @@ pub const ENDPOINT_ENV: &str = "VIBE_JARVIS_ENDPOINT";
 pub const MAX_LINE: usize = 8 * 1024 * 1024;
 
 /// Where the Jarvis app listens: [`ENDPOINT_ENV`], else the per-user
-/// default (see the module docs).
+/// default (see the module docs); a development build's
+/// ([`crate::target::is_dev_remote`]) has `-dev` in its name, so a dev
+/// Jarvis and its dev GUI never meet the installed ones.
 pub fn endpoint() -> PathBuf {
     if let Some(p) = std::env::var_os(ENDPOINT_ENV).filter(|p| !p.is_empty()) {
         return PathBuf::from(p);
@@ -40,7 +42,8 @@ fn default_endpoint() -> PathBuf {
         .chars()
         .map(|c| if c.is_ascii_alphanumeric() { c } else { '_' })
         .collect();
-    PathBuf::from(format!(r"\\.\pipe\vibe-jarvis-{user}"))
+    let dev = crate::target::dev_suffix();
+    PathBuf::from(format!(r"\\.\pipe\vibe-jarvis{dev}-{user}"))
 }
 
 #[cfg(not(windows))]
@@ -48,7 +51,7 @@ fn default_endpoint() -> PathBuf {
     dirs::runtime_dir()
         .or_else(dirs::home_dir)
         .unwrap_or_else(std::env::temp_dir)
-        .join(".vibe-jarvis.sock")
+        .join(format!(".vibe-jarvis{}.sock", crate::target::dev_suffix()))
 }
 
 /// What a client asks the app.

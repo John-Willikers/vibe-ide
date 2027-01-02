@@ -235,6 +235,30 @@ the GUI's Jarvis panel; when it can't talk, answers are toasts.
   window and the wait for a gap.
 - `scripts/jarvis-shot.sh`: the GUI's panel under Xvfb.
 
+## Trying a dev build (the Run button)
+
+The `gui-jarvis-windows` Run target (`.vibe/run.toml`) builds this branch's
+GUI, vibed and Jarvis for Windows, ships them to the PC and starts
+`vibe-gui --remote-dir .vibe-dev --with-jarvis`. The GUI starts the
+`vibe-jarvis.exe` next to it and Stop (or closing the GUI) ends both.
+
+With `--remote-dir .vibe-dev` Jarvis is a dev copy, so it runs beside an
+installed Jarvis without touching it:
+
+| What | Dev copy |
+| --- | --- |
+| Pipe | `\\.\pipe\vibe-jarvis-dev-<user>` (the dev GUI uses the same) |
+| Settings | `%APPDATA%\vibe-ide\jarvis-dev.json` |
+| Brain folder, gist cards, voiceprint | `%LOCALAPPDATA%\Vibe IDE\jarvis-dev` |
+| Log | the Run view (lines start `[jarvis]`); started by hand, `vibe-jarvis-dev.log` |
+| Daemons | the dev ones, `~/.vibe-dev` on each host |
+| Start with Windows | not offered |
+| Tray tooltip | starts with "(dev)" |
+
+The voice models are shared with the installed app, so Kokoro and the
+ears don't download again. The dev copy has its own voiceprint, so enroll
+again from its tray or the panel's Ears tab.
+
 ## Windows manual checklist
 
 Install the PR's installer (it now carries `vibe-jarvis.exe`; tick "Start

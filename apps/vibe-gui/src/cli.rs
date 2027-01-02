@@ -38,6 +38,14 @@ pub struct Cli {
     #[arg(long, value_name = "NAME")]
     pub remote_dir: Option<String>,
 
+    /// Also start the `vibe-jarvis` next to this executable, with the same
+    /// --remote-dir, for as long as the GUI runs (stopping the GUI stops
+    /// it). For development builds started by Run: with `.vibe-dev` it is
+    /// a dev Jarvis (its own pipe, settings and log), so it never meets
+    /// an installed one.
+    #[arg(long)]
+    pub with_jarvis: bool,
+
     /// Windows: write logs to the terminal that started vibe-gui instead of
     /// %LOCALAPPDATA%\Vibe IDE\logs\vibe-gui.log (same as
     /// VIBE_GUI_CONSOLE=1). Read in main before parsing; no effect elsewhere.
@@ -127,6 +135,16 @@ mod tests {
             let cli = parse(&[&format!("--remote={bad}")]).unwrap();
             assert!(cli.target().is_err(), "{bad:?} accepted");
         }
+    }
+
+    #[test]
+    fn with_jarvis_is_a_flag() {
+        assert!(
+            parse(&["--with-jarvis", "--remote-dir", ".vibe-dev"])
+                .unwrap()
+                .with_jarvis
+        );
+        assert!(!parse(&[]).unwrap().with_jarvis);
     }
 
     #[test]

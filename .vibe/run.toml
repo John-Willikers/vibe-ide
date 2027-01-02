@@ -40,6 +40,41 @@ artifacts = [
 ]
 args = ["--remote-dir", ".vibe-dev"]
 
+# The Windows GUI with a dev Jarvis: the same build as gui-windows plus
+# vibe-jarvis.exe, which the GUI starts next to itself (--with-jarvis) and
+# stops with it. With --remote-dir .vibe-dev it's a dev Jarvis: its own
+# pipe (vibe-jarvis-dev-<you>), settings (%APPDATA%\vibe-ide\jarvis-dev.json),
+# brain folder (%LOCALAPPDATA%\Vibe IDE\jarvis-dev), no Start with Windows,
+# "(dev)" in its tray tooltip; it talks to the dev daemons (~/.vibe-dev),
+# so an installed Jarvis and GUI run on untouched. Its log shows in the
+# Run view, lines starting "[jarvis]".
+[[target]]
+name = "gui-jarvis-windows"
+module = "cargo"
+run_on = "client"
+package = "vibe-gui"
+triple = "x86_64-pc-windows-gnu"
+profile = "ci-release"
+dockerfile = ".vibe/windows/Dockerfile"
+build = """
+cargo zigbuild --profile ci-release --locked -p vibed --target x86_64-unknown-linux-gnu.2.31
+mkdir -p /cache/target/dev-bundle
+cp /cache/target/x86_64-unknown-linux-gnu/ci-release/vibed /cache/target/dev-bundle/vibed-linux-x86_64
+cargo build --profile ci-release --locked -p vibed -p vibe-jarvis --target x86_64-pc-windows-gnu
+cargo fetch --locked --target x86_64-pc-windows-gnu
+WV2=$(awk '/^name = "webview2-com-sys"$/{getline; gsub(/[^0-9.]/, ""); print}' Cargo.lock)
+cp "$(ls "$CARGO_HOME"/registry/src/*/webview2-com-sys-"$WV2"/x64/WebView2Loader.dll | head -n1)" /cache/target/dev-bundle/
+"""
+artifacts = [
+  "/cache/target/x86_64-pc-windows-gnu/ci-release/sherpa-onnx-c-api.dll",
+  "/cache/target/dev-bundle/WebView2Loader.dll",
+  "/cache/target/x86_64-pc-windows-gnu/ci-release/onnxruntime.dll",
+  "/cache/target/dev-bundle/vibed-linux-x86_64",
+  "/cache/target/x86_64-pc-windows-gnu/ci-release/vibed.exe",
+  "/cache/target/x86_64-pc-windows-gnu/ci-release/vibe-jarvis.exe",
+]
+args = ["--remote-dir", ".vibe-dev", "--with-jarvis"]
+
 # A quick server-side target: the Run crate's own tests.
 [[target]]
 name = "test-run-crate"
