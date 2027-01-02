@@ -410,10 +410,13 @@ pub async fn call(
             &format!("{} (risky): confirmed with \"do it\" ({id})", held.tool),
             &held.readback,
         );
-        let result = run_with(pool, hub, gui, &held.tool, &held.args).await;
+        let result = run_with(pool, hub, gui, &held.tool, &held.args, true).await;
         log_result(hub, &held.tool, &result);
         return result;
     }
+    // The pins are the gate's, set by `prepare` on what was read back:
+    // from Claude they'd aim a plain yes past the risky re-check.
+    let args = &without_pins(args);
     let (tier, why) = classify(pool, name, args);
     if tier == Tier::Risky {
         let why = why.unwrap_or_default();
@@ -435,22 +438,41 @@ pub async fn call(
         &format!("{name} ({}): running", tier.label()),
         &args.to_string(),
     );
-    let result = run_with(pool, hub, gui, name, args).await;
+    let result = run_with(pool, hub, gui, name, args, false).await;
     log_result(hub, name, &result);
     result
 }
 
-/// [`run`], and `open_gui` (which needs the GUIs watching and the GUI
-/// to start).
+/// The keys only a confirmed read-back may carry ([`prepare`] sets them
+/// on the held call): `request_id` pins `answer_prompt` to the permission
+/// prompt that was read back, `as_message` sends it as a message.
+pub const PIN_KEYS: [&str; 2] = ["request_id", "as_message"];
+
+/// `args` without [`PIN_KEYS`]: what Claude's own call may say.
+pub fn without_pins(args: &Value) -> Value {
+    let mut args = args.clone();
+    if let Some(map) = args.as_object_mut() {
+        for k in PIN_KEYS {
+            map.remove(k);
+        }
+    }
+    args
+}
+
+/// [`run`] (or, `confirmed`, [`run_confirmed`]), and `open_gui` (which
+/// needs the GUIs watching and the GUI to start).
 pub async fn run_with(
     pool: &Arc<HostPool>,
     hub: &Hub,
     gui: Option<&Path>,
     name: &str,
     args: &Value,
+    confirmed: bool,
 ) -> Result<String, String> {
     if name == OPEN_GUI {
         open_gui(pool, hub, gui, args).await
+    } else if confirmed {
+        run_confirmed(pool, name, args).await
     } else {
         run(pool, name, args).await
     }
@@ -537,8 +559,29 @@ fn log_result(hub: &Hub, name: &str, result: &Result<String, String>) {
     }
 }
 
-/// Run write tool `name` with `args` (already allowed by the gate).
+/// Run write tool `name` with `args` (already allowed by the gate as an
+/// everyday call): [`PIN_KEYS`] are dropped, so an answer goes to the
+/// prompt waiting now, after the risky re-check.
 pub async fn run(pool: &Arc<HostPool>, name: &str, args: &Value) -> Result<String, String> {
+    run_as(pool, name, &without_pins(args), false).await
+}
+
+/// Run a call the user confirmed with "do it" (the gate's held `args`,
+/// pins and all).
+pub async fn run_confirmed(
+    pool: &Arc<HostPool>,
+    name: &str,
+    args: &Value,
+) -> Result<String, String> {
+    run_as(pool, name, args, true).await
+}
+
+async fn run_as(
+    pool: &Arc<HostPool>,
+    name: &str,
+    args: &Value,
+    confirmed: bool,
+) -> Result<String, String> {
     match name {
         START_SESSION => {
             let project = arg(args, "project").ok_or("project is required.")?;
@@ -596,8 +639,9 @@ pub async fn run(pool: &Arc<HostPool>, name: &str, args: &Value) -> Result<Strin
             let answer = arg(args, "answer").ok_or("answer is required.")?;
             // A confirmed read-back is pinned: to that very permission
             // prompt (`request_id`), or as a message (`as_message`).
-            let pinned = arg(args, "request_id");
-            let as_message = args.get("as_message").and_then(Value::as_bool) == Some(true);
+            let pinned = arg(args, "request_id").filter(|_| confirmed);
+            let as_message =
+                confirmed && args.get("as_message").and_then(Value::as_bool) == Some(true);
             let permission = match pinned {
                 Some(rid) => {
                     let ask = slot
@@ -633,7 +677,7 @@ pub async fn run(pool: &Arc<HostPool>, name: &str, args: &Value) -> Result<Strin
                 // up risky since (or in the meantime) isn't allowed on a
                 // plain yes.
                 if allow
-                    && pinned.is_none()
+                    && !confirmed
                     && let Some(why) = risky_text(&format!("{} {}", ask.tool_name, ask.summary))
                 {
                     return Err(format!(

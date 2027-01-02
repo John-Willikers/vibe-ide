@@ -24,6 +24,9 @@ Each user message is `<context>...</context>\\n\\n<style>S</style>\\n<question>`
                      more = "More about ABOUT: ..." (drilling into ABOUT)
   <job-result ...>   (a finished job's result) answer "Here's the gist,
                      boss: <the result's first paragraph>"
+  WORDS || answer it like Sonnet after he spoke up about a prompt: the
+                     session in the context's "You last spoke up" line gets
+                     answer_prompt with WORDS
   WORDS || ANY       the user said WORDS; do ANY of the above
                      (a job whose request has "AFTER: tool A {json} ;; tool B
                      {json}": its result turn calls those tools)
@@ -187,8 +190,9 @@ def turn(n, line):
     ctx, q = question_of(line)
     # "WORDS || SCRIPT": the user's words (what the app's gate hears) and
     # what to do (the script below).
+    words = q
     if " || " in q:
-        q = q.split(" || ", 1)[1].strip()
+        words, q = (x.strip() for x in q.split(" || ", 1))
     out({"type": "system", "subtype": "init", "model": "claude-sonnet-5", "session_id": "fake", "cwd": os.getcwd()})
     if q == "crash always":
         sys.exit(3)
@@ -222,6 +226,16 @@ def turn(n, line):
         args = json.loads(raw) if raw.strip() else {}
         text, is_error = call_tool(n, 0, name, args)
         say(f"msg_{n}_end", f"{name} said{' (error)' if is_error else ''}: {text}")
+        result()
+        return
+    if q == "answer it":
+        m = re.search(r"You last spoke up[^\n]*\(session id (\w+) on host key", ctx)
+        if not m:
+            say(f"msg_{n}", "Answer what, boss?")
+            result()
+            return
+        text, is_error = call_tool(n, 0, "answer_prompt", {"session": m.group(1), "answer": words})
+        say(f"msg_{n}_end", f"answer_prompt said{' (error)' if is_error else ''}: {text}")
         result()
         return
     if q.startswith("find "):

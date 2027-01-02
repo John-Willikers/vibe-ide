@@ -139,6 +139,138 @@ async fn permission_prompts_are_pinned(
     );
     assert!(slot.lock().permissions.contains_key("r4"));
     slot.lock().permissions.clear();
+
+    // Claude can't pin an everyday answer itself: a `request_id` (or
+    // `as_message`) of its own is dropped, so a plain yes to a risky
+    // prompt is held for "do it", and the prompt still waits.
+    ask_permission(slot, sid, "r5", "git push --force origin master");
+    for pins in [
+        json!({"session": sid8, "answer": "yes", "request_id": "r5"}),
+        json!({"session": sid8, "answer": "yes", "request_id": "r5", "as_message": true}),
+        json!({"session": sid8, "answer": "yes", "as_message": true}),
+    ] {
+        let (text, err) = brain_tool(jarvis, actions::ANSWER_PROMPT, pins.clone()).await;
+        assert!(!err && text.starts_with("NOT DONE YET"), "{pins}: {text}");
+        assert!(text.contains("Allow Bash in"), "{pins}: {text}");
+        assert!(slot.lock().permissions.contains_key("r5"), "{pins}");
+    }
+    // The reviewer's case: a harmless prompt first (what the tier check
+    // looks at), the risky one named by Claude's own `request_id`. The
+    // everyday answer goes to the harmless one (the daemon never asked
+    // a1, so it says so), never to r5.
+    ask_permission(slot, sid, "a1", "ls");
+    let (text, err) = brain_tool(
+        jarvis,
+        actions::ANSWER_PROMPT,
+        json!({"session": sid8, "answer": "yes", "request_id": "r5"}),
+    )
+    .await;
+    assert!(err && text.contains("permission request a1"), "{text}");
+    assert!(!text.contains("r5"), "{text}");
+    assert!(slot.lock().permissions.contains_key("r5"));
+    slot.lock().permissions.remove("a1");
+    // Straight through `run` (the everyday runner) too: refused.
+    let e = actions::run(
+        &jarvis.pool,
+        actions::ANSWER_PROMPT,
+        &json!({"session": sid8, "answer": "yes", "request_id": "r5", "as_message": true}),
+    )
+    .await
+    .unwrap_err();
+    assert!(e.contains("that needs a read-back"), "{e}");
+    assert!(slot.lock().permissions.contains_key("r5"));
+    // A spoken "do it" confirms the newest read-back (the ears' lines
+    // reach the same gate as typed ones).
+    let (text, _) = brain_tool(
+        jarvis,
+        actions::ANSWER_PROMPT,
+        json!({"session": sid8, "answer": "yes"}),
+    )
+    .await;
+    let id = confirmation_in(&text);
+    let (text, _) = jarvis
+        .ask_heard(&format!(r#"do it || tool confirm {{"id": "{id}"}}"#))
+        .await;
+    // The reply went to the daemon for r5 (which never asked it: this
+    // prompt is made up in the snapshot, so it says so).
+    assert!(
+        text.starts_with("confirm said (error): not found: permission request r5"),
+        "{text}"
+    );
+    slot.lock().permissions.clear();
+}
+
+/// He speaks up about a prompt waiting; the user answers out loud
+/// ("yeah, allow it", no session named): the brain's context names the
+/// session, answer_prompt answers it. A risky one is read back first.
+async fn announced_prompts_are_answered_by_voice(
+    jarvis: &vibe_jarvis::app::Jarvis,
+    slot: &vibe_jarvis::hosts::Slot,
+    sid: &str,
+) {
+    use vibe_jarvis::snapshot::{HostEvent, HostEventKind};
+    let sid8 = &sid[..8];
+    let announce = |n: usize| {
+        // Waiting on the user, as the host would say it.
+        if let Some(s) = slot.lock().sessions.get_mut(sid) {
+            s.status = SessionStatus::NeedsInput;
+        }
+        jarvis.on_host_event(
+            &slot.spec.key,
+            &HostEvent {
+                at_ms: vibe_client::jarvis::now_ms() + n as u64,
+                kind: HostEventKind::SessionInput,
+                session_id: Some(sid.into()),
+                project_id: None,
+                title: "fix the tray icon".into(),
+                body: format!("Asks to use Bash {n}"),
+                background: false,
+            },
+        );
+    };
+    let notices = || {
+        jarvis
+            .hub
+            .panel()
+            .conversation
+            .into_iter()
+            .filter(|c| {
+                c.who == vibe_client::jarvis::Who::Notice && c.text.contains("waiting on you")
+            })
+            .count()
+    };
+    let before = notices();
+    ask_permission(slot, sid, "a2", "cargo test");
+    announce(1);
+    wait_for("the prompt announced", || notices() > before).await;
+    let (ctx, _) = jarvis.ask_heard("context").await;
+    assert!(ctx.contains("You last spoke up on your own"), "{ctx}");
+    assert!(
+        ctx.contains(&format!("(session id {sid8} on host key")),
+        "{ctx}"
+    );
+    assert!(ctx.contains("asks to use Bash: cargo test"), "{ctx}");
+    // "Yeah, allow it": a permission reply for a2 went to the daemon
+    // (which never asked it, so it says so).
+    let (text, _) = jarvis.ask_heard("yeah, allow it || answer it").await;
+    assert!(
+        text.starts_with("answer_prompt said (error): not found: permission request a2"),
+        "{text}"
+    );
+    slot.lock().permissions.clear();
+
+    // A risky one: read back, the prompt waits for "do it".
+    ask_permission(slot, sid, "a3", "rm -rf target");
+    announce(2);
+    wait_for("the risky prompt announced", || notices() > before + 1).await;
+    let (text, _) = jarvis.ask_heard("yeah, allow it || answer it").await;
+    assert!(
+        text.starts_with("answer_prompt said: NOT DONE YET"),
+        "{text}"
+    );
+    assert!(text.contains("rm -rf target"), "{text}");
+    assert!(slot.lock().permissions.contains_key("a3"));
+    slot.lock().permissions.clear();
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -261,6 +393,7 @@ async fn start_answer_stop_merge_end_and_discard() {
     assert_eq!(slot.lock().sessions.len(), 1);
 
     permission_prompts_are_pinned(&jarvis, &slot, &sid).await;
+    announced_prompts_are_answered_by_voice(&jarvis, &slot, &sid).await;
 
     // Stop (straight through the actions: no gate involved here).
     let text = actions::run(

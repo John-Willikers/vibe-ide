@@ -51,7 +51,14 @@ toasts.
   where it reads a job's result, nor for another pipe client. A confirmed
   answer goes to exactly the permission prompt that was read back (refused
   if it's gone), and a plain yes never allows a prompt that turned risky
-  meanwhile. Every action, its tier and its confirmation is in the
+  meanwhile. Only the gate pins an answer to a prompt: a `request_id` /
+  `as_message` in Claude's own call is dropped (`actions::PIN_KEYS`), so
+  an everyday answer always goes through the risky re-check. Spoken lines
+  (the ears) reach the gate like typed ones, so "do it" works out loud.
+  Right after he speaks up about a prompt waiting, the brain's context
+  has a "You last spoke up" line naming the session (and the context
+  lists the permission prompts waiting), so "yeah, allow it" answers it
+  through `answer_prompt`, gate and all. Every action, its tier and its confirmation is in the
   Debug log (kind "action").
 - Project map (`src/projects.rs`): which host each project is on, from
   each host's project list (on connect, every minute, when a session names
@@ -451,3 +458,8 @@ Jarvis" on the last page, or start "Vibe Jarvis" from the Start menu).
 40. From a terminal: `vibe-gui.exe --remote <server> --project vibe-ide
     --new-session --prompt "say hi"` opens the project and starts the
     session.
+41. By voice: "hey Jarvis, merge the Dale one", then (no wake word, in
+    the follow-up window) "do it": merged. A session asks permission
+    for `cargo test`; he says it's waiting on you; "yeah, allow it": it
+    runs. One asking for `rm -rf target`: "yeah, allow it" gets a
+    read-back, and only "do it" allows it.

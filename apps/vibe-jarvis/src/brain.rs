@@ -78,6 +78,9 @@ tool answers NOT DONE YET with a read-back and a confirmation id. Read it back t
 one sentence and ask them to say \"do it\". Only when their next words are \"do it\", call \
 confirm with that id; never call confirm in the same turn as the read-back, and never on \
 \"yeah\" or \"sure\". If a tool asks \"Which host?\" or \"Which one?\", ask the user; never guess.
+- Right after you spoke up about a session waiting on the user (the context's \"You last spoke \
+up\" line), their \"yeah, allow it\", \"no\" or an answer is about that session: call \
+answer_prompt with it and their words. The same gate applies (a risky prompt is read back).
 - If you're not sure what the user said, or which session or project they mean, ask (\"Say \
 again?\"); never act on a guess.
 - If a host is down, say so and answer about the others. Never make up sessions, projects or \

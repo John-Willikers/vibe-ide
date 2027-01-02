@@ -163,6 +163,7 @@ impl Jarvis {
         let context: crate::brain::ContextFn = {
             let pool = Arc::clone(&pool);
             let hub = Arc::clone(&hub);
+            let announcer = Arc::clone(&announcer);
             Arc::new(move || {
                 let status = hub.status();
                 let text = crate::context::render(
@@ -170,7 +171,9 @@ impl Jarvis {
                     &status.held,
                     &crate::context::now_text(),
                 );
-                crate::jobs::with_jobs(text, &status.jobs)
+                let text = crate::jobs::with_jobs(text, &status.jobs);
+                // What he just brought up: "yeah, allow it" answers it.
+                crate::context::with_section(text, &announcer.context_section())
             })
         };
         let brain = Brain::new(cfg.brain.clone(), Arc::clone(&hub), Arc::clone(&context));
