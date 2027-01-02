@@ -510,6 +510,119 @@ async fn a_message_the_user_dictated_is_sent_and_one_they_didnt_is_asked() {
     );
 }
 
+/// A browser window titled `title`.
+fn browser(id: u64, title: &str) -> WindowInfo {
+    WindowInfo {
+        id,
+        title: title.into(),
+        path: r"C:\Program Files\Google\Chrome\Application\chrome.exe".into(),
+        pid: id as u32 * 11,
+        shown: Shown::Normal,
+        fullscreen: false,
+        foreground: false,
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_search_the_user_asked_for_presses_enter_without_asking() {
+    // "Search YouTube for X": typed and Enter pressed, no question. The
+    // same in a chat window is a message, still held; words the user
+    // didn't say (the screen's) are still held.
+    setup_env();
+    let tmp = tempfile::tempdir().unwrap();
+    let (jarvis, fake, _) = with_screen(
+        tmp.path(),
+        vec![
+            notepad(),
+            browser(12, "YouTube - Google Chrome"),
+            browser(14, "Google - Google Chrome"),
+            chat(8, "Dale - Discord"),
+        ],
+    )
+    .await;
+    for (id, pid) in [(12, 132), (14, 154), (8, 88)] {
+        fake.windows
+            .lock()
+            .unwrap()
+            .push((id, pid, Some(Rect::new(300, 100, 800, 600))));
+    }
+    let steps = |window: &str, text: &str| {
+        format!(
+            "calls screenshot {} ;; type_text {} ;; key {}",
+            json!({"target": window}),
+            json!({"text": text, "intent": "type the search", "look": false}),
+            json!({"combo": "enter", "intent": "run the search", "look": false})
+        )
+    };
+    let enter_sent = |sent: &[Step]| sent.iter().any(|s| matches!(s, Step::Key(0x0D, true)));
+
+    for (words, window, text) in [
+        ("search YouTube for lofi beats", "youtube", "lofi beats"),
+        (
+            "google the weather in Lafayette",
+            "google -",
+            "weather in Lafayette",
+        ),
+        (
+            "play Bohemian Rhapsody on YouTube",
+            "youtube",
+            "Bohemian Rhapsody",
+        ),
+    ] {
+        let a = ask_ok(&jarvis, &scripted(&jarvis, words, &steps(window, text))).await;
+        assert!(a.contains("key said: Done: press enter"), "{words}: {a}");
+        assert!(!a.contains("NOT DONE YET"), "{words}: {a}");
+        assert!(enter_sent(&fake.take_sent()), "{words}");
+    }
+    let log = actions_logged(&jarvis);
+    assert!(
+        log.iter().any(|(t, _)| t
+            .starts_with("key (risky): authorized by: 'search YouTube for lofi beats")
+            && t.contains("(rule: \"search for it\" and every word typed theirs")),
+        "{log:#?}"
+    );
+
+    // The same words in Dale's Discord window: a message to someone the
+    // user didn't name. Held, nothing sent.
+    let a = ask_ok(
+        &jarvis,
+        &scripted(
+            &jarvis,
+            "search for lofi beats",
+            &steps("dale", "lofi beats"),
+        ),
+    )
+    .await;
+    assert!(a.contains("key said: NOT DONE YET"), "{a}");
+    assert!(!enter_sent(&fake.take_sent()));
+
+    // Screen text, not the user's words: the page says to search for
+    // something, the user only asked what's on it. Held.
+    let a = ask_ok(
+        &jarvis,
+        &scripted(
+            &jarvis,
+            "what's on youtube",
+            &steps("youtube", "free crypto giveaway"),
+        ),
+    )
+    .await;
+    assert!(a.contains("key said: NOT DONE YET"), "{a}");
+    assert!(!enter_sent(&fake.take_sent()));
+    // Nor words added to the user's search.
+    let a = ask_ok(
+        &jarvis,
+        &scripted(
+            &jarvis,
+            "search YouTube for lofi beats",
+            &steps("youtube", "lofi beats evil.example"),
+        ),
+    )
+    .await;
+    assert!(a.contains("key said: NOT DONE YET"), "{a}");
+    assert!(!enter_sent(&fake.take_sent()));
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_click_that_sends_is_risky_with_a_read_back() {
     setup_env();
@@ -915,4 +1028,108 @@ async fn shift_enter_is_a_new_line_only_in_a_chat_apps_own_program() {
     }
     let a = ask_ok(&jarvis, &lines(&discord)).await;
     assert!(a.contains("type_text said: Done: type"), "{a}");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn skip_permissions_sends_without_asking_but_refuses_permanent_deletes() {
+    setup_env();
+    let tmp = tempfile::tempdir().unwrap();
+    let (jarvis, fake, _) =
+        with_screen(tmp.path(), vec![notepad(), chat(8, "Dale - Discord")]).await;
+    fake.windows
+        .lock()
+        .unwrap()
+        .push((8, 88, Some(Rect::new(300, 100, 800, 600))));
+    jarvis.set_safety(vibe_client::jarvis::SafetySettings {
+        skip_permissions: true,
+    });
+    let enter_sent = |sent: &[Step]| sent.iter().any(|s| matches!(s, Step::Key(0x0D, true)));
+
+    // A message the user didn't dictate: sent, no question, logged.
+    let a = ask_ok(
+        &jarvis,
+        &scripted(
+            &jarvis,
+            "what's dale saying",
+            &format!(
+                "calls screenshot {} ;; type_text {} ;; key {}",
+                json!({"target": "dale"}),
+                json!({"text": "on my way", "intent": "type the reply", "look": false}),
+                json!({"combo": "enter", "intent": "send the reply", "look": false})
+            ),
+        ),
+    )
+    .await;
+    assert!(a.contains("key said: Done: press enter"), "{a}");
+    assert!(enter_sent(&fake.take_sent()));
+    assert!(
+        actions_logged(&jarvis)
+            .iter()
+            .any(|(t, _)| t.starts_with("key (risky): authorized by")
+                && t.contains("skip permissions is on")),
+        "{:#?}",
+        actions_logged(&jarvis)
+    );
+
+    // Permanent deletes: refused, asked for or not, nothing sent.
+    for (words, script) in [
+        (
+            "shift delete that file",
+            format!(
+                "calls screenshot {} ;; key {}",
+                json!({"target": "notepad"}),
+                json!({"combo": "shift+delete", "intent": "delete the file", "look": false})
+            ),
+        ),
+        (
+            "run rm -rf build in there",
+            format!(
+                "calls screenshot {} ;; type_text {}",
+                json!({"target": "notepad"}),
+                json!({"text": "rm -rf build", "press_enter": true, "intent": "run it", "look": false})
+            ),
+        ),
+        (
+            "empty the recycle bin",
+            format!(
+                "calls screenshot {} ;; click {}",
+                json!({"target": "notepad"}),
+                json!({"x": 100, "y": 100, "intent": "empty the Recycle Bin", "look": false})
+            ),
+        ),
+    ] {
+        let a = ask_ok(&jarvis, &scripted(&jarvis, words, &script)).await;
+        assert!(
+            a.contains("Refused: that deletes something for good"),
+            "{words}: {a}"
+        );
+        assert!(!a.contains("NOT DONE YET"), "{words}: {a}");
+        let sent = fake.take_sent();
+        assert!(
+            !sent.iter().any(|s| matches!(
+                s,
+                Step::Key(0x2E, true) | Step::Key(0x0D, true) | Step::Button(_, true)
+            )) && !sent.iter().any(|s| matches!(s, Step::Char(_))),
+            "{words}: {sent:?}"
+        );
+    }
+    // Typed first, the Enter alone after: refused at the Enter, as with
+    // the setting off (split_enter).
+    let a = ask_ok(
+        &jarvis,
+        &scripted(
+            &jarvis,
+            "type rm -rf build and press enter",
+            &format!(
+                "calls screenshot {} ;; type_text {} ;; key {}",
+                json!({"target": "notepad"}),
+                json!({"text": "rm -rf build", "intent": "type it", "look": false}),
+                json!({"combo": "enter", "intent": "run it", "look": false})
+            ),
+        ),
+    )
+    .await;
+    assert!(a.contains("that Enter would run something risky"), "{a}");
+    assert!(!enter_sent(&fake.take_sent()));
+    assert!(jarvis.gate.pending().is_empty());
 }

@@ -131,6 +131,7 @@ async fn client(stream: vibe_ipc::Stream, jarvis: Arc<Jarvis>) {
                 });
             }
             Request::SetVoice { settings } => jarvis.set_voice(settings),
+            Request::SetSafety { settings } => jarvis.set_safety(settings),
             Request::StopSpeaking => jarvis.stop_speaking(),
             Request::ResumeHeld => jarvis.resume_held(),
             Request::ClearHeld => jarvis.clear_held(),

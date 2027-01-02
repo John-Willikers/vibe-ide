@@ -492,12 +492,60 @@ pub fn is_yes(text: &str) -> bool {
     if w.is_empty() || w.len() > MAX_ANSWER_WORDS || text.contains('?') || is_no(text) {
         return false;
     }
-    if w.iter()
-        .any(|x| matches!(x.as_str(), "not" | "don't" | "dont" | "no" | "wait"))
-    {
+    if w.iter().any(|x| {
+        matches!(
+            x.as_str(),
+            "not" | "don't" | "dont" | "no" | "wait" | "hold" | "never" | "cancel"
+        )
+    }) {
         return false;
     }
-    YES.iter().any(|p| starts_with_words(&w, p))
+    // "Alright, go for it", "well okay": the yes after a word in front.
+    let lead = w
+        .iter()
+        .position(|x| !YES_LEADS.contains(&x.as_str()))
+        .unwrap_or(w.len());
+    YES.iter().any(|p| starts_with_words(&w[lead..], p)) || CONSENT.iter().any(|p| has_words(&w, p))
+}
+
+/// Said in front of a yes ("alright, go for it", "oh yeah").
+const YES_LEADS: [&str; 8] = [
+    "alright", "well", "oh", "hey", "jarvis", "boss", "then", "and",
+];
+
+/// A yes said anywhere in a short reply: "you have my okay", "that's
+/// fine", "sounds good".
+const CONSENT: [&str; 22] = [
+    "my okay",
+    "my ok",
+    "my permission",
+    "my blessing",
+    "my go ahead",
+    "my approval",
+    "that's fine",
+    "thats fine",
+    "that's ok",
+    "that's okay",
+    "that works",
+    "fine by me",
+    "sounds good",
+    "sounds great",
+    "please do",
+    "go for it",
+    "go ahead",
+    "do that",
+    "do it",
+    "green light",
+    "all good",
+    "you may",
+];
+
+/// `w` has the words of `phrase` in a row.
+fn has_words(w: &[String], phrase: &str) -> bool {
+    let p: Vec<&str> = phrase.split_whitespace().collect();
+    w.len() >= p.len()
+        && w.windows(p.len())
+            .any(|win| win.iter().zip(&p).all(|(a, b)| a == b))
 }
 
 /// The user's reply is a no.
@@ -584,6 +632,15 @@ mod tests {
             "go ahead",
             "let’s do it",
             "bring it on",
+            "You have my okay.",
+            "you have my permission",
+            "that's fine",
+            "go for it",
+            "alright, go for it",
+            "sounds good",
+            "please do",
+            "yep do that",
+            "okay go",
         ] {
             assert!(is_yes(y), "{y}");
             assert!(!is_no(y), "{y}");
@@ -607,6 +664,12 @@ mod tests {
             "what's running?",
             "okay not that one",
             "the answer is yes",
+            "not okay",
+            "don't, wait",
+            "that's not fine",
+            "you don't have my okay",
+            "wait, sounds good but hold on",
+            "is that fine?",
         ] {
             assert!(!is_yes(other), "{other}");
         }

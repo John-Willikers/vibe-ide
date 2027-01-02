@@ -19,16 +19,18 @@ pub enum Tab {
     Jobs,
     Voice,
     Ears,
+    Safety,
     Debug,
 }
 
 impl Tab {
-    pub const ALL: [Tab; 6] = [
+    pub const ALL: [Tab; 7] = [
         Tab::Conversation,
         Tab::Held,
         Tab::Jobs,
         Tab::Voice,
         Tab::Ears,
+        Tab::Safety,
         Tab::Debug,
     ];
 
@@ -39,6 +41,7 @@ impl Tab {
             Tab::Jobs => "Jobs",
             Tab::Voice => "Voice",
             Tab::Ears => "Ears",
+            Tab::Safety => "Safety",
             Tab::Debug => "Debug log",
         }
     }

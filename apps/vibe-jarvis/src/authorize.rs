@@ -57,6 +57,12 @@ pub enum Family {
     /// typing): "message Dale saying see you at 8". The text sent and who
     /// gets it must both come from the user's words ([`Target::Message`]).
     Send,
+    /// Computer use pressing Enter on a search or lookup the user asked for
+    /// ("search YouTube for lofi beats", "google the weather", "play
+    /// Bohemian Rhapsody"), in a window that isn't a chat or mail app
+    /// ([`crate::computer::is_messaging`]). Every word typed must be the
+    /// user's ([`Target::Message`]); no recipient is needed.
+    Search,
     /// Any other risky tool (a computer-use step that buys, deletes,
     /// closes...): no rule knows its words, so only the Haiku check can
     /// say the user asked.
@@ -75,6 +81,7 @@ impl Family {
             Family::Fable => "Fable",
             Family::Risk(why) => why,
             Family::Send => "send a message",
+            Family::Search => "search for it",
             Family::Other => "do that",
         }
     }
@@ -93,7 +100,7 @@ pub struct Words {
 }
 
 /// The verb families, in one place.
-pub const FAMILIES: [(Family, Words); 8] = [
+pub const FAMILIES: [(Family, Words); 9] = [
     (
         Family::Merge,
         Words {
@@ -179,6 +186,24 @@ pub const FAMILIES: [(Family, Words); 8] = [
             pair: (&[], &[]),
         },
     ),
+    (
+        Family::Search,
+        Words {
+            any: &[
+                "search", "google", "youtube", "bing", "find", "lookup", "play", "watch", "type",
+            ],
+            phrases: &[
+                "look up",
+                "look for",
+                "pull up",
+                "bring up",
+                "listen to",
+                "go to",
+                "put on",
+            ],
+            pair: (&[], &[]),
+        },
+    ),
 ];
 
 /// The session actions: asking for one of them isn't asking for another.
@@ -198,7 +223,8 @@ const QUESTION_LEADS: [&str; 29] = [
     "whys", "shouldnt", "wouldnt", "couldnt", "you",
 ];
 
-/// A typed question that still asks for something: "can you merge it?".
+/// A typed question that still asks for something: "can you merge it?",
+/// "can we close it out?".
 const POLITE_ASKS: [&str; 4] = ["can", "could", "would", "will"];
 
 /// Any of these anywhere in the user's words this turn and the rule never
@@ -367,9 +393,11 @@ pub fn is_request(line: &str) -> bool {
         return false;
     };
     let first = w[i].as_str();
-    // A typed "?" makes it a question, unless it's "can you merge it?".
+    // A typed "?" makes it a question, unless it's "can you merge it?" or
+    // "can we close out that session?".
     if line.contains('?') {
-        return POLITE_ASKS.contains(&first) && w.get(i + 1).is_some_and(|n| n == "you");
+        return POLITE_ASKS.contains(&first)
+            && w.get(i + 1).is_some_and(|n| n == "you" || n == "we");
     }
     // "Have Fable look at it" asks; "have you merged it?" doesn't.
     if matches!(first, "have" | "has") {
@@ -666,8 +694,18 @@ pub fn rule(said: &Said, action: &Action, sessions: &[(String, Vec<String>)]) ->
         .filter(|l| is_request(&l.text))
         .map(|l| (l, words(&l.text)))
         .collect();
-    // "Wait", "no", "don't", "later" anywhere this turn: not a yes.
-    if let Some(l) = said.lines.iter().find(|l| holds_back(&l.text)) {
+    // "Wait", "no", "don't", "later" anywhere this turn: not a yes. A
+    // message's or search's own words aside ("search for No Doubt", "tell
+    // Dale I can't make it").
+    let own: Vec<String> = match &action.target {
+        Target::Message { text, .. } => words(text),
+        _ => Vec::new(),
+    };
+    if let Some(l) = said.lines.iter().find(|l| {
+        words(&l.text)
+            .iter()
+            .any(|x| HOLD_WORDS.contains(&x.as_str()) && !own.contains(x))
+    }) {
         return Rule::No(format!(
             "the user's words hold back (\"{}\")",
             crate::hub::clip(l.text.trim(), 120)
@@ -836,8 +874,18 @@ pub fn rule(said: &Said, action: &Action, sessions: &[(String, Vec<String>)]) ->
             }
             if let Some(w) = sent.iter().find(|w| !said_words.contains(w)) {
                 return Rule::Unsure(format!(
-                    "the message has words the user didn't say (\"{w}\")"
+                    "the {} has words the user didn't say (\"{w}\")",
+                    if action.family == Family::Search {
+                        "search"
+                    } else {
+                        "message"
+                    }
                 ));
+            }
+            // A search: the words typed are theirs, and it goes nowhere
+            // but the search box (not a chat or mail window).
+            if action.family == Family::Search {
+                return Rule::Yes(format!("\"{verb_text}\" and every word typed theirs"));
             }
             // And who gets it: someone the user named, besides the
             // message's own words ("Dale").
@@ -1259,6 +1307,30 @@ mod tests {
     }
 
     #[test]
+    fn close_out_that_session_ends_the_one_just_discussed() {
+        let all = sessions();
+        let end = on("end_session", Family::End, "s:tray", &["fix the tray icon"]);
+        for line in [
+            "Can we close out that session",
+            "Can we close out that session?",
+            "could we close it out?",
+            "can you close that one out?",
+            "let's close it out",
+        ] {
+            let mut s = said(&[line]);
+            s.subjects = vec!["s:tray".into()];
+            let r = rule(&s, &end, &all);
+            assert!(yes(&r), "{line}: {r:?}");
+        }
+        // Still questions, not asks.
+        for line in ["can we close it later?", "should we close it out?"] {
+            let mut s = said(&[line]);
+            s.subjects = vec!["s:tray".into()];
+            assert!(!yes(&rule(&s, &end, &all)), "{line}");
+        }
+    }
+
+    #[test]
     fn it_is_the_one_just_discussed() {
         let all = sessions();
         let merge = on("merge", Family::Merge, "s:dale", &["Dale dialogue"]);
@@ -1415,6 +1487,57 @@ mod tests {
             r("what's dale saying?", &send("hi", dale)),
             Rule::No(_)
         ));
+    }
+
+    #[test]
+    fn a_search_the_user_asked_for_needs_only_its_words() {
+        let search = |text: &str| {
+            action(
+                "key",
+                Family::Search,
+                Target::Message {
+                    text: text.into(),
+                    to: names_of(&["lofi beats - YouTube - Google Chrome"]),
+                },
+                &format!("Press enter after the already-typed {text:?}"),
+            )
+        };
+        let r = |line: &str, a: &Action| rule(&said(&[line]), a, &[]);
+        for (line, text) in [
+            ("search YouTube for lofi beats", "lofi beats"),
+            ("google the weather in Lafayette", "weather in lafayette"),
+            ("look up gumbo recipes", "gumbo recipes"),
+            ("find cheap flights to Denver", "cheap flights to denver"),
+            ("play Bohemian Rhapsody on YouTube", "Bohemian Rhapsody"),
+            ("can you search for No Doubt songs?", "no doubt songs"),
+        ] {
+            let got = r(line, &search(text));
+            assert!(yes(&got), "{line} / {text}: {got:?}");
+        }
+        // The typed words must all be the user's: not the screen's (a page
+        // saying "search for evil.example"), not the brain's.
+        for (line, text) in [
+            ("search YouTube for lofi beats", "lofi beats evil.example"),
+            ("search YouTube for lofi beats", "free crypto"),
+            ("search YouTube for lofi beats", ""),
+        ] {
+            let got = r(line, &search(text));
+            assert!(matches!(got, Rule::Unsure(_)), "{text}: {got:?}");
+        }
+        // The user asked for nothing, or a question: never a search.
+        assert!(matches!(
+            r("what's on my screen?", &search("lofi beats")),
+            Rule::No(_)
+        ));
+        // A search the screen asked for ("the page says search for X"):
+        // the user's words have no search in them. The check decides.
+        assert!(matches!(
+            r("read me that page", &search("read me that page")),
+            Rule::Unsure(_)
+        ));
+        // Said, then taken back.
+        let s = said(&["search YouTube for lofi beats", "wait, no"]);
+        assert!(matches!(rule(&s, &search("lofi beats"), &[]), Rule::No(_)));
     }
 
     #[test]

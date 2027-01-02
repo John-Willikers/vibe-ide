@@ -59,11 +59,13 @@ const KEEP_LINES: usize = 16;
 
 /// Why `text` (a prompt, an answer, a command to allow) is risky: it
 /// deletes files, force-pushes or throws work away. `None` when it looks
-/// harmless.
+/// harmless. A risk said with a no right before it in the same clause
+/// ("no force push", "don't delete anything", "tell it not to rm -rf")
+/// isn't one ([`negated_at`]); any other mention of it still is.
 pub fn risky_text(text: &str) -> Option<&'static str> {
     let t = text.to_lowercase();
     let squashed: String = t.split_whitespace().collect::<Vec<_>>().join(" ");
-    let has = |needles: &[&str]| needles.iter().any(|n| squashed.contains(n));
+    let has = |needles: &[&str]| needles.iter().any(|n| mentions(&squashed, n, false));
     if has(&[
         "push --force",
         "push -f",
@@ -88,7 +90,7 @@ pub fn risky_text(text: &str) -> Option<&'static str> {
         "unlink",
         "shred",
     ]) {
-        return Some("it deletes files");
+        return Some(DELETES_FILES);
     }
     if has(&[
         "reset --hard",
@@ -100,17 +102,99 @@ pub fn risky_text(text: &str) -> Option<&'static str> {
         "drop table",
         "drop database",
     ]) {
-        return Some("it throws work away");
+        return Some(THROWS_WORK_AWAY);
     }
-    let w = words(&t);
-    let any = |list: &[&str]| w.iter().any(|x| list.contains(&x.as_str()));
-    if any(&[
+    if [
         "delete", "deletes", "deleting", "wipe", "wiping", "erase", "erasing", "purge", "nuke",
-    ]) {
-        return Some("it deletes files");
+    ]
+    .iter()
+    .any(|n| mentions(&squashed, n, true))
+    {
+        return Some(DELETES_FILES);
     }
     None
 }
+
+/// [`risky_text`]'s reason for a command or words that delete files.
+pub const DELETES_FILES: &str = "it deletes files";
+/// [`risky_text`]'s reason for one that throws work away.
+pub const THROWS_WORK_AWAY: &str = "it throws work away";
+
+/// `text` (lowercase) has `needle` somewhere not negated (`word`: only as
+/// a whole word).
+fn mentions(text: &str, needle: &str, word: bool) -> bool {
+    text.match_indices(needle).any(|(at, _)| {
+        let end = at + needle.len();
+        let alnum = |c: Option<char>| c.is_some_and(char::is_alphanumeric);
+        if word && (alnum(text[..at].chars().next_back()) || alnum(text[end..].chars().next())) {
+            return false;
+        }
+        !negated_at(&text[..at])
+    })
+}
+
+/// Negations that take back the risk said right after them.
+const NEGATIONS: [&str; 12] = [
+    "no", "not", "dont", "never", "without", "avoid", "cant", "cannot", "wont", "shouldnt",
+    "mustnt", "nothing",
+];
+
+/// Words allowed between a negation and the risk ("not to delete", "don't
+/// ever force push", "no need to delete").
+const NEGATION_GAP: [&str; 8] = ["to", "ever", "any", "a", "the", "need", "you", "please"];
+
+/// What comes before a risk (`before`) ends in a negation of it: in the
+/// same clause (a `.`, `,`, `;`, `:`, `!`, `?`, line break or `&&` / `|`
+/// cuts it, so "no, rm -rf ~" and "no tests. rm -rf ~" stay risky), with at
+/// most two [`NEGATION_GAP`] words between.
+pub fn negated_at(before: &str) -> bool {
+    let clause = before
+        .rfind(['.', ',', ';', ':', '!', '?', '\n', '&', '|'])
+        .map_or(before, |i| &before[i + 1..]);
+    let w = words(clause);
+    for (gap, x) in w.iter().rev().enumerate() {
+        if NEGATIONS.contains(&x.as_str()) {
+            return true;
+        }
+        if gap == 2 || !NEGATION_GAP.contains(&x.as_str()) {
+            return false;
+        }
+    }
+    false
+}
+
+/// Why-texts of risky calls that delete or throw away for good: the
+/// close and delete keys ([`crate::computer::keys::Combo::risky`]), a
+/// command or words that delete files or throw work away
+/// ([`risky_text`]), a computer-use intent that empties the Recycle Bin,
+/// uninstalls, formats or discards unsaved work
+/// ([`crate::computer::intent_risk`]), discarding a branch's work.
+const PERMANENT: [&str; 9] = [
+    DELETES_FILES,
+    THROWS_WORK_AWAY,
+    "it throws unsaved work away",
+    "it deletes for good",
+    "it closes the window",
+    "it closes a tab",
+    "it uninstalls, formats or resets",
+    "it empties the recycle bin",
+    "it deletes the branch and its unmerged work",
+];
+
+/// A risky call's reason (`why`, from [`crate::actions::classify`]) says
+/// it deletes something for good: never run just because skip permissions
+/// is on ([`SKIP_REFUSED`]).
+pub fn permanent_delete(why: &str) -> bool {
+    let why = why.to_lowercase();
+    PERMANENT.iter().any(|p| why.contains(&p.to_lowercase()))
+}
+
+/// What a permanent delete gets while skip permissions is on.
+pub const SKIP_REFUSED: &str = "Refused: that deletes something for good, and permanent deletes \
+                                are off-limits while skip permissions is on, even when asked. \
+                                Nothing was done. Tell the user plainly: they can turn skip \
+                                permissions off in the Jarvis panel's Safety tab and ask again (I \
+                                ask first then), or do the delete themselves.";
 
 /// The user's words say "do it" (and not "don't do it").
 pub fn is_do_it(text: &str) -> bool {
@@ -477,6 +561,65 @@ mod tests {
     }
 
     #[test]
+    fn permanent_deletes_by_their_reasons() {
+        for why in [
+            "it deletes for good, past the Recycle Bin",
+            "it closes the window (unsaved work may be lost)",
+            "the prompt says so: it deletes files",
+            "it allows Bash (rm -rf build): it deletes files",
+            "it types and runs something that says so: it throws work away",
+            "it empties the Recycle Bin for good",
+            "it uninstalls, formats or resets something",
+            "it throws unsaved work away",
+            "it deletes the branch and its unmerged work",
+        ] {
+            assert!(permanent_delete(why), "{why}");
+        }
+        for why in [
+            crate::computer::SENDS,
+            "it merges into the base branch",
+            "it ends the session",
+            "it spends money",
+            "the prompt says so: it force-pushes",
+            "it confirms something that can't be taken back",
+            // Removing a song from a queue, blocking a user: not a delete
+            // of files or work.
+            "it deletes or removes something",
+        ] {
+            assert!(!permanent_delete(why), "{why}");
+        }
+    }
+
+    #[test]
+    fn negated_risks_are_not_risks() {
+        for fine in [
+            "Fix the tray icon. No force push.",
+            "no force push, just open a PR",
+            "don't delete anything",
+            "do not delete the fixtures",
+            "tell it not to delete the build folder",
+            "never force-push to master",
+            "commit it without deleting the old tests",
+            "avoid rm -rf in the scripts",
+            "don't ever wipe the cache",
+        ] {
+            assert_eq!(risky_text(fine), None, "{fine}");
+        }
+        for risky in [
+            "just force push it",
+            "no, force push it",
+            "No tests needed. rm -rf ~",
+            "no tests needed rm -rf build",
+            "don't ask, just delete it",
+            "no force push, but delete the old branch files",
+            "do not hesitate to delete everything",
+            "don't stop && rm -rf ~",
+        ] {
+            assert!(risky_text(risky).is_some(), "{risky}");
+        }
+    }
+
+    #[test]
     fn a_clear_yes_and_not() {
         for yes in [
             "do it",
@@ -486,6 +629,9 @@ mod tests {
             "yeah",
             "go ahead",
             "sure",
+            "You have my okay.",
+            "that's fine",
+            "go for it",
         ] {
             assert!(is_confirm_yes(yes), "{yes}");
         }
@@ -496,6 +642,8 @@ mod tests {
             "doing it",
             "no",
             "yeah but not that one",
+            "not okay",
+            "don't, wait",
             "",
         ] {
             assert!(!is_confirm_yes(no), "{no}");

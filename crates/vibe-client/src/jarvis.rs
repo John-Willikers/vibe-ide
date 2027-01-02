@@ -101,6 +101,9 @@ pub enum Request {
     /// Mute the wake word for `minutes` (0: unmute). Push-to-talk still
     /// works while muted.
     Mute { minutes: u32 },
+    /// Change the safety settings (the panel's Safety tab); kept in his
+    /// settings. The change shows in [`Status::safety`].
+    SetSafety { settings: SafetySettings },
     /// Out with what's held ("what you got?", the Held tab's button).
     ResumeHeld,
     /// Drop what's held and waiting, unsaid (the Held tab's button).
@@ -293,6 +296,19 @@ pub struct Status {
     pub voice: VoiceView,
     /// The ears: the microphone, the wake word, the user's voiceprint.
     pub ears: EarsView,
+    /// The safety settings (skip permissions).
+    pub safety: SafetySettings,
+}
+
+/// How careful Jarvis is with risky actions (`jarvis.json`'s `safety`).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct SafetySettings {
+    /// Like Claude Code's `--dangerously-skip-permissions`: risky actions
+    /// (sends, buys, merges, ending sessions, force-pushes) run without a
+    /// confirm question, each one logged. Permanent deletes are refused
+    /// outright while it's on. Off on a fresh install.
+    pub skip_permissions: bool,
 }
 
 /// The ears (the microphone and wake word), for the panel and the tray.

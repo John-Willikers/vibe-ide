@@ -286,6 +286,8 @@ pub fn app_config(
         // No real screen either (tests/computer.rs sets a fake one).
         screen: Arc::new(vibe_jarvis::computer::Unsupported),
         computer: Default::default(),
+        safety: Default::default(),
+        settings_path: None,
         runs_dir: tmp.join("launches"),
     }
 }

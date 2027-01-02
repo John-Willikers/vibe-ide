@@ -63,6 +63,10 @@ pub struct Config {
     /// Computer use's settings: the panic stop's hotkey, the step budget
     /// (`jarvis.json`'s `computer`).
     pub computer: crate::settings::ComputerSettings,
+    /// Skip permissions (`jarvis.json`'s `safety`; off by default).
+    pub safety: vibe_client::jarvis::SafetySettings,
+    /// Where a change to [`Self::safety`] is saved (`None`: not saved).
+    pub settings_path: Option<PathBuf>,
     /// Where run targets' programs are downloaded to and launched from
     /// ([`crate::runs`]).
     pub runs_dir: PathBuf,
@@ -124,6 +128,10 @@ impl Config {
             computer: crate::settings::default_path()
                 .map(|p| crate::settings::JarvisSettings::load_from(&p).computer)
                 .unwrap_or_default(),
+            safety: crate::settings::default_path()
+                .map(|p| crate::settings::JarvisSettings::load_from(&p).safety)
+                .unwrap_or_default(),
+            settings_path: crate::settings::default_path(),
             runs_dir: default_work_dir().join("launches"),
         }
     }
@@ -159,6 +167,8 @@ pub struct Jarvis {
     pub computer: Arc<crate::computer::Computer>,
     /// The programs run targets launched on this PC.
     pub runner: Arc<crate::runs::Runner>,
+    /// Skip permissions is on ([`crate::settings::JarvisSettings::safety`]).
+    skip_permissions: std::sync::atomic::AtomicBool,
     /// The user's turn being said as it's written (words added to it
     /// re-arm it).
     stream: std::sync::Mutex<Vec<Arc<crate::reply::Streamed>>>,
@@ -260,7 +270,9 @@ impl Jarvis {
             .budget
             .store(cfg.computer.budget(), std::sync::atomic::Ordering::SeqCst);
         let runner = crate::runs::Runner::new(cfg.runs_dir.clone());
+        let skip_permissions = std::sync::atomic::AtomicBool::new(cfg.safety.skip_permissions);
         let jarvis = Arc::new(Self {
+            skip_permissions,
             haiku,
             runner,
             cfg,
@@ -291,6 +303,7 @@ impl Jarvis {
             }));
         }
         jarvis.publish_voice();
+        jarvis.publish_safety();
         // The panic stop: a global hotkey (the tray registers it).
         jarvis
             .hub
@@ -547,6 +560,63 @@ impl Jarvis {
             }
         }
         self.publish_voice();
+    }
+
+    /// Skip permissions is on: risky actions run without a confirm
+    /// question, permanent deletes are refused ([`crate::actions::call`]).
+    pub fn skip_permissions(&self) -> bool {
+        self.skip_permissions
+            .load(std::sync::atomic::Ordering::SeqCst)
+    }
+
+    /// Change the safety settings (the panel): kept in `jarvis.json`,
+    /// shown in the status, logged.
+    pub fn set_safety(&self, settings: vibe_client::jarvis::SafetySettings) {
+        let was = self.skip_permissions.swap(
+            settings.skip_permissions,
+            std::sync::atomic::Ordering::SeqCst,
+        );
+        if was != settings.skip_permissions {
+            log::warn!(
+                "skip permissions turned {}",
+                if settings.skip_permissions {
+                    "on"
+                } else {
+                    "off"
+                }
+            );
+            self.hub.debug(
+                DebugKind::Action,
+                &format!(
+                    "skip permissions turned {}",
+                    if settings.skip_permissions {
+                        "on"
+                    } else {
+                        "off"
+                    }
+                ),
+                if settings.skip_permissions {
+                    "risky actions run without asking; permanent deletes are refused"
+                } else {
+                    "risky actions the user didn't ask for are asked first again"
+                },
+            );
+        }
+        if let Some(path) = &self.cfg.settings_path {
+            let mut s = crate::settings::JarvisSettings::load_from(path);
+            s.safety = settings;
+            if let Err(e) = s.save_to(path) {
+                log::warn!("saving {}: {e}", path.display());
+            }
+        }
+        self.publish_safety();
+    }
+
+    fn publish_safety(&self) {
+        let safety = vibe_client::jarvis::SafetySettings {
+            skip_permissions: self.skip_permissions(),
+        };
+        self.hub.update_status(|s| s.safety = safety);
     }
 
     /// Stop talking now (the tray, the panel).
@@ -1229,6 +1299,7 @@ impl Jarvis {
             haiku: &self.haiku,
             computer: &self.computer,
             runner: &self.runner,
+            skip_permissions: self.skip_permissions(),
         }
     }
 
