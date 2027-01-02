@@ -70,6 +70,23 @@ toasts.
   `vibe-gui --remote <host> --project <name>` (`--wsl <distro>` /
   `--state-dir <dir>` for the other hosts), with `--session <id>` or
   `--new-session [--prompt <text>]` when asked.
+- Plan mode by voice (`src/plan.rs`): the GUI's Plan tab, out loud, over
+  the same client messages (no protocol change). `start_plan` ("let's
+  plan out the tray icon on vibe-ide": `StartPlanThread` with the words
+  as its prompt, or an inbox idea that matches) waits up to 75 s for the
+  planner's first answer and hands it to the brain, which briefs it
+  through the usual spoken / full split. That thread becomes the
+  current one (`PlanDesk`, in the brain's context: "Current Plan
+  thread …"), so follow-ups go to it with `plan_say` without naming it
+  (`ChatSend`, then the answer once its turn ends; "still thinking" past
+  the wait, and the Done announcement says when). `read_plan` has its
+  last answer, drafts and spikes (`GetPlan`), `list_plans` the threads
+  and the idea inbox, `decide_spike` approves or rejects a proposed spike,
+  `stop_planning` lets go of the current thread. `publish_drafts`
+  (`PublishDrafts`) makes GitHub issues: risky, read back with the draft
+  titles ("Create 2 GitHub issue(s) in vibe-ide from the plan …") and run
+  only on "do it". Only the write tools change the current thread (a
+  job's `read_plan` doesn't).
 - Escalation (#212): Sonnet scores each request by the rubric in
   `src/escalate.rs` (`escalate::RUBRIC`; `escalate::score` is the same
   rubric as code) and hands hard ones to `escalate`. Opus
@@ -273,7 +290,10 @@ toasts.
   window and the wait for a gap.
 - Hands: `tests/hands.rs`, `tests/actions.rs`,
   `tests/projects.rs`, `tests/open_gui.rs`: the write tools, "do it",
-  "Which host?", launch-or-switch.
+  "Which host?", launch-or-switch; `tests/plan.rs`: a Plan thread
+  started out loud with the planner's answer back, a spoken follow-up to
+  the current thread, drafts read back, publish held until "do it",
+  an inbox idea planned, stop_planning, a slow planner.
 - `cargo test -p vibe-gui --no-default-features --lib cli`: `--project` and
   friends, parsing back what Jarvis builds.
 - `scripts/jarvis-shot.sh`: the GUI's panel under Xvfb.
@@ -463,3 +483,17 @@ Jarvis" on the last page, or start "Vibe Jarvis" from the Start menu).
     for `cargo test`; he says it's waiting on you; "yeah, allow it": it
     runs. One asking for `rm -rf target`: "yeah, allow it" gets a
     read-back, and only "do it" allows it.
+
+### Plan mode by voice
+
+42. "Hey Jarvis, let's plan out a dark mode for the tray on vibe-ide":
+    after a bit he briefs what the planner asks back. The GUI's Plan tab
+    shows the new thread with your words as its first message.
+43. Answer the planner's question out loud (in the follow-up window or
+    with "hey Jarvis", not naming the plan): it lands in the same thread;
+    he briefs the answer. "What have we got so far?": the drafts.
+44. "Make those issues": he reads back the titles and waits; "yeah"
+    doesn't publish; "do it" does, and he says the issue numbers. The
+    Plan tab shows them published.
+45. "We're done planning", then "what's running?": an ordinary answer
+    (nothing goes to the planner).

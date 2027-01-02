@@ -28,7 +28,9 @@
 //!   is the user there (the hosts' notifications hubs)?
 //! - [`tools`]: the tool registry and the read-only tools; [`actions`]:
 //!   the write tools, behind [`gate`]'s "do it"; [`projects`]: which
-//!   host a project is on; [`mcp`]: the `vibe-jarvis mcp` server Claude
+//!   host a project is on; [`plan`]: Plan mode by voice (the current
+//!   Plan thread, its drafts published behind "do it"); [`dispatch`]:
+//!   starting work on issues on the host with room; [`mcp`]: the `vibe-jarvis mcp` server Claude
 //!   starts, which calls them over the pipe;
 //! - [`tray`]: the Windows tray icon, menu and Ask box;
 //! - [`voice`]: the text-to-speech engines and the speaker; [`ears`]:
@@ -44,6 +46,7 @@ pub mod autostart;
 pub mod brain;
 pub mod claude_check;
 pub mod context;
+pub mod dispatch;
 pub mod ears;
 pub mod escalate;
 pub mod gate;
@@ -55,6 +58,7 @@ pub mod instance;
 pub mod jobs;
 pub mod logging;
 pub mod mcp;
+pub mod plan;
 pub mod presence;
 pub mod projects;
 pub mod server;

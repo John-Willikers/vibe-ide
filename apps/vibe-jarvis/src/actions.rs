@@ -155,6 +155,8 @@ pub fn specs() -> Vec<ToolSpec> {
 /// Is `name` one of the write tools?
 pub fn is_action(name: &str) -> bool {
     specs().iter().any(|t| t.name == name)
+        || crate::plan::is_plan_action(name)
+        || crate::dispatch::is_dispatch_action(name)
 }
 
 /// A string argument, trimmed, not empty.
@@ -250,6 +252,8 @@ pub fn yes_or_no(answer: &str) -> Option<bool> {
 pub fn classify(pool: &HostPool, name: &str, args: &Value) -> (Tier, Option<String>) {
     let risky = |why: &str| (Tier::Risky, Some(why.to_string()));
     match name {
+        n if crate::plan::is_plan_action(n) => crate::plan::classify(n, args),
+        n if crate::dispatch::is_dispatch_action(n) => crate::dispatch::classify(n, args),
         END_SESSION => risky("it ends the session"),
         DISCARD_BRANCH => risky("it deletes the branch and its unmerged work"),
         MERGE => risky("it merges into the base branch"),
@@ -287,11 +291,20 @@ pub fn classify(pool: &HostPool, name: &str, args: &Value) -> (Tier, Option<Stri
 /// A risky call made exact (the session or project resolved to its id
 /// and host, so `confirm` runs what was read back), and its read-back.
 pub async fn prepare(
-    pool: &Arc<HostPool>,
+    hands: &Hands<'_>,
     name: &str,
     args: &Value,
     why: &str,
 ) -> Result<(Value, String), String> {
+    let pool = hands.pool;
+    if crate::plan::is_plan_action(name) {
+        let (exact, text) = crate::plan::prepare(pool, hands.plans, name, args).await?;
+        return Ok((exact, format!("{text} (risky: {why})")));
+    }
+    if crate::dispatch::is_dispatch_action(name) {
+        let (exact, text) = crate::dispatch::prepare(pool, name, args).await?;
+        return Ok((exact, format!("{text} (risky: {why})")));
+    }
     let mut exact = args.clone();
     let text = match name {
         START_SESSION | OPEN_GUI => {
@@ -369,19 +382,29 @@ pub async fn prepare(
     Ok((exact, format!("{text} (risky: {why})")))
 }
 
+/// What the write tools act with: the hosts, the gate, the hub, the GUI
+/// to start, and the current Plan thread.
+pub struct Hands<'a> {
+    pub pool: &'a Arc<HostPool>,
+    pub gate: &'a Gate,
+    pub hub: &'a Hub,
+    pub gui: Option<&'a Path>,
+    pub plans: &'a crate::plan::PlanDesk,
+}
+
 /// Write tool `name(args)` from Claude, through the gate: everyday ones
 /// run, risky ones are held for "do it"; `confirm` runs a held one. All of
 /// them refuse unless `user_turn` (the brain is answering the user's own
 /// words, see [`crate::brain::Brain::in_user_turn`]).
 pub async fn call(
-    pool: &Arc<HostPool>,
-    gate: &Gate,
-    hub: &Hub,
-    gui: Option<&Path>,
+    hands: &Hands<'_>,
     user_turn: bool,
     name: &str,
     args: &Value,
 ) -> Result<String, String> {
+    let Hands {
+        pool, gate, hub, ..
+    } = *hands;
     // Only in a turn the user started (their words in front of the
     // brain): not while it reads a job's result, not from another client.
     if !user_turn {
@@ -410,7 +433,7 @@ pub async fn call(
             &format!("{} (risky): confirmed with \"do it\" ({id})", held.tool),
             &held.readback,
         );
-        let result = run_with(pool, hub, gui, &held.tool, &held.args, true).await;
+        let result = run_with(hands, &held.tool, &held.args, true).await;
         log_result(hub, &held.tool, &result);
         return result;
     }
@@ -420,7 +443,7 @@ pub async fn call(
     let (tier, why) = classify(pool, name, args);
     if tier == Tier::Risky {
         let why = why.unwrap_or_default();
-        let (exact, readback) = prepare(pool, name, args, &why).await?;
+        let (exact, readback) = prepare(hands, name, args, &why).await?;
         let id = gate.hold(name, exact, &readback);
         hub.debug(
             DebugKind::Action,
@@ -438,7 +461,7 @@ pub async fn call(
         &format!("{name} ({}): running", tier.label()),
         &args.to_string(),
     );
-    let result = run_with(pool, hub, gui, name, args, false).await;
+    let result = run_with(hands, name, args, false).await;
     log_result(hub, name, &result);
     result
 }
@@ -459,18 +482,22 @@ pub fn without_pins(args: &Value) -> Value {
     args
 }
 
-/// [`run`] (or, `confirmed`, [`run_confirmed`]), and `open_gui` (which
-/// needs the GUIs watching and the GUI to start).
+/// [`run`] (or, `confirmed`, [`run_confirmed`]), `open_gui` (which needs
+/// the GUIs watching and the GUI to start), the Plan tools
+/// ([`crate::plan`]) and the dispatcher's ([`crate::dispatch`]).
 pub async fn run_with(
-    pool: &Arc<HostPool>,
-    hub: &Hub,
-    gui: Option<&Path>,
+    hands: &Hands<'_>,
     name: &str,
     args: &Value,
     confirmed: bool,
 ) -> Result<String, String> {
+    let pool = hands.pool;
     if name == OPEN_GUI {
-        open_gui(pool, hub, gui, args).await
+        open_gui(pool, hands.hub, hands.gui, args).await
+    } else if crate::plan::is_plan_action(name) {
+        crate::plan::run(pool, hands.plans, name, args).await
+    } else if crate::dispatch::is_dispatch_action(name) {
+        crate::dispatch::run(pool, name, args).await
     } else if confirmed {
         run_confirmed(pool, name, args).await
     } else {

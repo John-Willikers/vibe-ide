@@ -116,6 +116,9 @@ pub fn registry() -> Vec<ToolSpec> {
     ];
     // Finding work by what it is about, transcripts, sub-agents (#209).
     tools.extend(crate::work::specs());
+    // Plan mode and the dispatcher (their read-only tools and write tools).
+    tools.extend(crate::plan::specs());
+    tools.extend(crate::dispatch::specs());
     // The write tools, after the read-only ones.
     tools.extend(crate::actions::specs());
     tools
@@ -671,6 +674,8 @@ mod tests {
                 crate::transcripts::SEARCH_TRANSCRIPTS,
                 crate::agents::LIST_AGENTS,
                 crate::agents::READ_AGENT,
+                crate::plan::LIST_PLANS,
+                crate::plan::READ_PLAN,
             ]
         );
         // Jobs get every read-only tool but escalate (no write tools).

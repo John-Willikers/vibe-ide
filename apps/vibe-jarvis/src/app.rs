@@ -108,6 +108,8 @@ pub struct Jarvis {
     pub voice: Option<Arc<VoiceSpeaker>>,
     /// Risky actions waiting for "do it", and what the user last said.
     pub gate: crate::gate::Gate,
+    /// The Plan thread the user is talking to ("let's plan out X").
+    pub plans: Arc<crate::plan::PlanDesk>,
     /// Background Opus / Fable jobs.
     pub jobs: Arc<crate::jobs::Jobs>,
     /// The ears (when [`Config::ears`] is set).
@@ -160,10 +162,12 @@ impl Jarvis {
             let a = Arc::clone(&announcer);
             hub.set_speak_up(Arc::new(move |item| a.push(item)));
         }
+        let plans = Arc::new(crate::plan::PlanDesk::default());
         let context: crate::brain::ContextFn = {
             let pool = Arc::clone(&pool);
             let hub = Arc::clone(&hub);
             let announcer = Arc::clone(&announcer);
+            let plans = Arc::clone(&plans);
             Arc::new(move || {
                 let status = hub.status();
                 let text = crate::context::render(
@@ -173,7 +177,9 @@ impl Jarvis {
                 );
                 let text = crate::jobs::with_jobs(text, &status.jobs);
                 // What he just brought up: "yeah, allow it" answers it.
-                crate::context::with_section(text, &announcer.context_section())
+                let text = crate::context::with_section(text, &announcer.context_section());
+                // The Plan thread follow-ups go to.
+                crate::context::with_section(text, &plans.context_section())
             })
         };
         let brain = Brain::new(cfg.brain.clone(), Arc::clone(&hub), Arc::clone(&context));
@@ -202,6 +208,7 @@ impl Jarvis {
             gists,
             voice,
             gate: crate::gate::Gate::default(),
+            plans,
             jobs,
             ears: cfg_ears,
             announcer,
@@ -608,17 +615,18 @@ impl Jarvis {
                 crate::hub::clip(&text, crate::tools::MAX_RESULT)
             })
         } else if crate::actions::is_action(name) {
-            crate::actions::call(
-                &self.pool,
-                &self.gate,
-                &self.hub,
-                self.cfg.gui.as_deref(),
-                self.brain.in_user_turn(),
-                name,
-                args,
-            )
-            .await
-            .map(|t| crate::hub::clip(&t, crate::tools::MAX_RESULT))
+            crate::actions::call(&self.hands(), self.brain.in_user_turn(), name, args)
+                .await
+                .map(|t| crate::hub::clip(&t, crate::tools::MAX_RESULT))
+        } else if crate::plan::is_plan_tool(name) {
+            // Plan mode's read-only tools.
+            crate::plan::run(&self.pool, &self.plans, name, args)
+                .await
+                .map(|t| crate::hub::clip(&t, crate::tools::MAX_RESULT))
+        } else if crate::dispatch::is_dispatch_tool(name) {
+            crate::dispatch::run(&self.pool, name, args)
+                .await
+                .map(|t| crate::hub::clip(&t, crate::tools::MAX_RESULT))
         } else {
             crate::tools::call(&self.pool, name, args).await
         };
@@ -632,6 +640,17 @@ impl Jarvis {
             &text,
         );
         (text, is_error)
+    }
+
+    /// What the write tools act with.
+    pub fn hands(&self) -> crate::actions::Hands<'_> {
+        crate::actions::Hands {
+            pool: &self.pool,
+            gate: &self.gate,
+            hub: &self.hub,
+            gui: self.cfg.gui.as_deref(),
+            plans: &self.plans,
+        }
     }
 
     /// "Open panel": the GUIs watching show it; with none, start the GUI
