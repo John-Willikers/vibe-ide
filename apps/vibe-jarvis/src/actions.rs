@@ -155,6 +155,7 @@ pub fn specs() -> Vec<ToolSpec> {
 /// Is `name` one of the write tools?
 pub fn is_action(name: &str) -> bool {
     specs().iter().any(|t| t.name == name)
+        || name == crate::desktop::WINDOW
         || crate::plan::is_plan_action(name)
         || crate::dispatch::is_dispatch_action(name)
 }
@@ -396,6 +397,8 @@ pub struct Hands<'a> {
     pub hub: &'a Hub,
     pub gui: Option<&'a Path>,
     pub plans: &'a crate::plan::PlanDesk,
+    /// The PC's windows ([`crate::desktop`]).
+    pub windows: &'a Arc<dyn crate::desktop::WindowBackend>,
 }
 
 /// Write tool `name(args)` from Claude, through the gate: everyday ones
@@ -489,7 +492,7 @@ pub fn without_pins(args: &Value) -> Value {
 }
 
 /// [`run`] (or, `confirmed`, [`run_confirmed`]), `open_gui` (which needs
-/// the GUIs watching and the GUI to start), the Plan tools
+/// the GUIs watching and the GUI to start), `window` ([`crate::desktop`]), the Plan tools
 /// ([`crate::plan`]) and the dispatcher's ([`crate::dispatch`]).
 pub async fn run_with(
     hands: &Hands<'_>,
@@ -500,6 +503,8 @@ pub async fn run_with(
     let pool = hands.pool;
     if name == OPEN_GUI {
         open_gui(pool, hands.hub, hands.gui, args).await
+    } else if name == crate::desktop::WINDOW {
+        crate::desktop::window(Arc::clone(hands.windows), hands.hub, args).await
     } else if crate::plan::is_plan_action(name) {
         crate::plan::run(pool, hands.plans, name, args).await
     } else if crate::dispatch::is_dispatch_action(name) {
