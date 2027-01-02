@@ -264,7 +264,12 @@ pub fn yes_or_no(answer: &str) -> Option<bool> {
 /// an Enter or a click then may send it, whatever the intent says).
 pub fn classify_in(hands: &Hands<'_>, name: &str, args: &Value) -> (Tier, Option<String>) {
     if crate::computer::is_input(name) {
-        return crate::computer::classify_with(name, args, &hands.computer.typed());
+        return crate::computer::classify_with(
+            name,
+            args,
+            &hands.computer.typed(),
+            &hands.computer.shot_window(),
+        );
     }
     classify(hands.pool, name, args)
 }
@@ -688,9 +693,14 @@ pub fn action_of(
         // Computer use sending a message: the text that goes (all of it,
         // what's typed and not sent yet) and who it goes to.
         n if crate::computer::is_input(n)
-            && crate::computer::classify_with(n, exact, &hands.computer.typed())
-                .1
-                .as_deref()
+            && crate::computer::classify_with(
+                n,
+                exact,
+                &hands.computer.typed(),
+                &hands.computer.shot_window(),
+            )
+            .1
+            .as_deref()
                 == Some(crate::computer::SENDS) =>
         {
             let mut text = hands.computer.typed();

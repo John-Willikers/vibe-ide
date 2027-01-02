@@ -503,6 +503,38 @@ const COMMAND_WORDS: [&str; 44] = [
     "files",
 ];
 
+/// Tokens that are the command (or the plain verb) itself, skipped when a
+/// risky command's targets are read: each one whole word ("rm", "git",
+/// "clean", "Remove-Item", "delete"). Any other argument whose words are
+/// all [`COMMAND_WORDS`] (".git", "head", "origin", "files") is a target
+/// no words can name.
+const COMMAND_NAMES: [&str; 24] = [
+    "rm",
+    "rmdir",
+    "rd",
+    "del",
+    "git",
+    "clean",
+    "remove-item",
+    "unlink",
+    "shred",
+    "sudo",
+    "push",
+    "reset",
+    "checkout",
+    "restore",
+    "drop",
+    "table",
+    "database",
+    "delete",
+    "remove",
+    "wipe",
+    "erase",
+    "purge",
+    "yes",
+    "allow",
+];
+
 /// What a risky command acts on: its words that aren't [`COMMAND_WORDS`]
 /// ("rm -rf build" → "build"), or why that can't be told from words
 /// (`Err`): a chain or redirect (`;`, `&&`, `||`, `|`, `>`), a home,
@@ -527,6 +559,12 @@ fn command_targets(command: &str) -> Result<Vec<String>, String> {
         {
             return Err(format!("it touches {bare:?}"));
         }
+        // The command itself ("rm", "git", "Remove-Item"): skipped.
+        if bare.chars().all(|c| c.is_alphabetic() || c == '-')
+            && COMMAND_NAMES.contains(&bare.to_lowercase().as_str())
+        {
+            continue;
+        }
         let words = name_words(bare);
         if words.is_empty() {
             // Plain words ("the", "it") are just English; anything else
@@ -536,8 +574,28 @@ fn command_targets(command: &str) -> Result<Vec<String>, String> {
             }
             return Err(format!("it touches {bare:?}"));
         }
-        for w in words {
-            if !COMMAND_WORDS.contains(&w.as_str()) && !out.contains(&w) {
+        // An argument (or a part of its path) made only of command words
+        // (".git", "head", "origin", "build/.git"): what it touches can't
+        // be told from words.
+        let mut targets: Vec<String> = Vec::new();
+        for part in bare.split(['/', '\\']).filter(|p| !p.is_empty()) {
+            let part_words = name_words(part);
+            let mine: Vec<String> = part_words
+                .iter()
+                .filter(|w| !COMMAND_WORDS.contains(&w.as_str()))
+                .cloned()
+                .collect();
+            if mine.is_empty() && !(part_words.is_empty() && part.chars().all(char::is_alphabetic))
+            {
+                return Err(format!("it touches {bare:?}"));
+            }
+            targets.extend(mine);
+        }
+        if targets.is_empty() {
+            return Err(format!("it touches {bare:?}"));
+        }
+        for w in targets {
+            if !out.contains(&w) {
                 out.push(w);
             }
         }
@@ -1404,6 +1462,14 @@ mod tests {
             "rm -rf /build",
             "rm -rf buildings",
             "rm -rf build .",
+            "rm -rf build .git",
+            "rm -rf build head",
+            "rm -rf build origin",
+            "rm -rf build files",
+            "rm -rf build bash",
+            "rm -rf build/.git",
+            "del /s build",
+            "rd /s build",
         ] {
             let r = rule(&s, &prompt(other), &all);
             assert!(matches!(r, Rule::Unsure(_)), "{other}: {r:?}");

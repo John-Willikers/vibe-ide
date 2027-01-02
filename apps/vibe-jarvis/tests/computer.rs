@@ -160,7 +160,9 @@ async fn a_screenshot_is_an_image_and_a_click_lands_on_its_real_pixel() {
     let a = ask_ok(
         &jarvis,
         &q(
-            "type hi in notepad",
+            // The user dictates both lines: a line break may run what is
+            // typed outside a chat app, so it is weighed as a send.
+            "write hi and yo in notepad",
             "type_text",
             json!({"text": "hi\nyo", "intent": "two lines in Notepad", "look": false}),
         ),
