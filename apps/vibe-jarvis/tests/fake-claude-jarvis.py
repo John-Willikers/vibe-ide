@@ -24,6 +24,8 @@ Each user message is `<context>...</context>\\n\\n<style>S</style>\\n<question>`
                      more = "More about ABOUT: ..." (drilling into ABOUT)
   <job-result ...>   (a finished job's result) answer "Here's the gist,
                      boss: <the result's first paragraph>"
+  end TEXT           answer TEXT and end the conversation (<end/>)
+  slow TEXT          wait 4 s, then answer "You asked: <question>"
   WORDS || answer it like Sonnet after he spoke up about a prompt: the
                      session in the context's "You last spoke up" line gets
                      answer_prompt with WORDS
@@ -50,9 +52,9 @@ request R picks what happens:
 
 With a --system-prompt starting "You are Jarvis's ears" it is the ears'
 "talking to me?" check (`-p --output-format json`, the line on stdin as
-<line>...</line><how>...</how>): ABOUT when the line has " he ", "told" or
+<line>...</line><how>...</how>): ABOUT when the line has " he ", "told", "jarvis is" or
 "said" in it, UNCLEAR when it has under two words, else TO_ME; each check
-is appended to <state>/ears-checks.
+is appended to <state>/ears-checks (with the <last> exchange it got).
 
 Every brain start appends its argv (JSON) to <state>/starts, the state folder
 being --fake-state=DIR (or $FAKE_JARVIS_STATE); every job appends
@@ -280,6 +282,19 @@ def turn(n, line):
         say(f"msg_{n}", "Here's the gist, boss: " + body.strip().split("\n\n")[0] + extra)
         result()
         return
+    if q.lower().startswith("slow "):
+        # A brain turn that takes a while.
+        import time
+        time.sleep(4)
+        say(f"msg_{n}", "You asked: " + q)
+        result()
+        return
+    if q.lower().startswith("end "):
+        # The conversation is done: the reply ends with <end/>.
+        rest = q[4:].strip()
+        say(f"msg_{n}", f"<spoken>{rest}</spoken>\n\n{rest}\n<end/>")
+        result()
+        return
     say(f"msg_{n}", "You asked: " + q)
     result()
 
@@ -321,7 +336,7 @@ def ears_check():
     prompt = sys.stdin.read()
     line = prompt.split("<line>", 1)[-1].split("</line>", 1)[0].strip()
     low = " " + line.lower() + " "
-    if " he " in low or "told" in low or "said" in low:
+    if " he " in low or "told" in low or "said" in low or " jarvis is " in low:
         verdict = "ABOUT"
     elif len(line.split()) < 2:
         verdict = "UNCLEAR"
@@ -329,7 +344,8 @@ def ears_check():
         verdict = "TO_ME"
     if STATE:
         with open(os.path.join(STATE, "ears-checks"), "a") as f:
-            f.write(json.dumps({"line": line, "verdict": verdict, "argv": ARGS}) + "\n")
+            last = prompt.split("<last>", 1)[-1].split("</last>", 1)[0].strip() if "<last>" in prompt else ""
+            f.write(json.dumps({"line": line, "verdict": verdict, "last": last, "argv": ARGS}) + "\n")
     out({"type": "result", "subtype": "success", "is_error": False, "result": verdict})
 
 

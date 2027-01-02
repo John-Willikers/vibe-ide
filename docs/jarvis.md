@@ -54,7 +54,12 @@ toasts.
   meanwhile. Only the gate pins an answer to a prompt: a `request_id` /
   `as_message` in Claude's own call is dropped (`actions::PIN_KEYS`), so
   an everyday answer always goes through the risky re-check. Spoken lines
-  (the ears) reach the gate like typed ones, so "do it" works out loud.
+  (the ears) reach the gate like typed ones, so "do it" works out loud;
+  the user's lines the ears take themselves (a dismiss, a hold phrase, a
+  line for someone else, "Say again?") count as words that aren't "do
+  it", and a dismiss ("we're good", "that's all") or a conversation going
+  quiet drops every read-back waiting (Debug log: "dismissed: dropped N
+  read-back(s)…" / "the conversation went quiet: dropped N read-back(s)…").
   Right after he speaks up about a prompt waiting, the brain's context
   has a "You last spoke up" line naming the session (and the context
   lists the permission prompts waiting), so "yeah, allow it" answers it
@@ -184,9 +189,48 @@ toasts.
   wake with nobody talking just before it, the hotkey, a plain yes/no in
   the follow-up window are to him; the rest goes to a one-off Haiku call
   answering TO_ME / ABOUT / UNCLEAR; ABOUT is ignored, UNCLEAR gets "Say
-  again?"). Only then does the brain hear it. When his spoken answer ends
-  in a question (and after "Yes, boss?" / "Say again?") he listens 8 s
-  for the answer without the wake word, once he's done talking.
+  again?"). Only then does the brain hear it.
+  Conversation mode (`conversation.rs`): the wake word, the hotkey, or a
+  reply after he spoke up on his own opens a conversation ("conversation
+  opened" in the Debug log). While it's open every utterance is taken
+  without the wake word (a voiced frame starts it, a second of silence
+  ends it, as after a wake) and he keeps listening after each answer. It
+  is still only the user: the voice check runs on every line (and fails
+  closed), and "talking to me?" runs too, with the default flipped: a line
+  is for him unless it's clearly for someone else ("hold on babe", "nah I
+  was talking to Dale", someone called babe / bro / guys / mom… at the
+  front or the end; "ignored: talking to someone else") or about him
+  ("Jarvis is…"); those are ignored and the conversation stays open. Only
+  lines the rules can't settle (Jarvis mentioned mid-sentence, a "Jarvis
+  is…" that may be a call) go to the Haiku check, with the last exchange
+  in a `<last>` tag. It closes ("conversation closed: …" with why) when
+  the user dismisses him ("fuck off", "never mind", "that's all", "thanks,
+  that's it", "we're good", "I'm done"; in a conversation also "later
+  Jarvis" / "thanks Jarvis"): a soft chime, nothing said; when the brain
+  ends its reply with `<end/>` (the system prompt: when the request is
+  handled and nothing's pending; the app ignores it while his spoken
+  answer ends in a question, a read-back waits for "do it" or a Fable /
+  retry yes is pending, logging "the brain would end the conversation,
+  but …"); after
+  `conversation_idle_secs` (20 by default, in `jarvis.json`'s `ears`)
+  without a word from the user once he's done talking (only the user's
+  voice counts: other voices, the TV, don't hold it open; the spell
+  doesn't run out while a line of the user's is being answered); and on
+  mute, the ears turned off, enrollment or a lost microphone. A
+  conversation line heard just before it closed is dropped ("ignored: the
+  conversation closed"); the brain gets one line at a time. He never
+  captures while he talks (headphones, no echo cancellation): only the
+  barge-in phrases cut in, and "hold up" / "Jarvis, stop" stop him but
+  keep the conversation open (a barge-in's second of silence counts from
+  when he stops); a line he starts talking over ends right there, his
+  voice never in it. No conversation while muted (the hotkey is one-shot
+  then), nor before enrollment: without a voiceprint every line needs the
+  wake word, and replies without it are "ignored: no voiceprint,
+  conversation lines need one". The
+  tray tooltip says "in a conversation", the Ears tab "listening
+  (conversation…)". Outside a conversation, after he speaks up on his own
+  he listens `follow_up_secs` (8) for a reply without the wake word; a
+  reply for him opens a conversation.
   Push-to-talk: a global hotkey (`Ctrl+Alt+J` by default; the tray
   registers it with `RegisterHotKey`), the tray's Listen now and the Ears
   tab's button. Enrollment ("Teach Jarvis my voice…" in the tray, or the
@@ -208,9 +252,12 @@ toasts.
   "Boss, Dale's tavern dialogue is waiting on you." A prompt already
   answered is dropped unsaid. Only voice and a chime (toasts without a
   voice): never a window. He waits while he talks, thinks or hears you,
-  and while the ears hear anyone talking (a voice within 1.5 s); after
+  while a conversation is open (it all comes once it closes, unless you
+  ask "what you got?" in it), and while the ears hear anyone talking (a
+  voice within 1.5 s); after
   20 s without a gap, one soft chime. After each he listens 8 s without
-  the wake word: "not right now" / "give me a sec" / "later" holds it
+  the wake word (a reply opens a conversation): "not right now" / "give
+  me a sec" / "later" holds it
   (and what comes after, quietly); "okay, go ahead" / "what you got?"
   (or the Held tab's Go ahead) says them, from where he left off, gap or
   not. Held 15 minutes: one soft chime. Muted ("go quiet") or away, he
@@ -285,8 +332,15 @@ toasts.
 - The ears: `tests/ears_fake.rs` (every `cargo test`): the decisions on
   fake engines (tones for voices): the user's wake answered, another
   voice dropped, lines about him ignored, a mumble gets "Say again?" and
-  the answer is heard in the follow-up window, quiet / dismiss /
-  barge-in, turning the ears off and on. `tests/ears.rs` plays WAV clips
+  the answer is heard without the wake word, quiet / dismiss /
+  barge-in, turning the ears off and on; conversations: three lines after
+  one wake all answered, another voice / "hold on babe" / "I was talking
+  to Dale" ignored with it still open, "fuck off" / "that's all" / "later
+  Jarvis" close it, the brain's `<end/>` closes it unless he asked a
+  question, a quiet spell closes it (on the microphone's clock), mute
+  closes it, barge-in keeps it and talk while he speaks isn't heard, the
+  announcer waits for it to close and a reply to an announcement opens
+  one. `tests/ears.rs` plays WAV clips
   (`tests/fixtures/ears/`, made by `scripts/jarvis-ears-fixtures.sh`:
   Kokoro voices stand in for the user and for others) into the real
   engines; it downloads the models (~115 MB) once, so it's ignored by
@@ -434,7 +488,23 @@ Jarvis" on the last page, or start "Vibe Jarvis" from the Start menu).
     (0.xx < 0.50)". Tell a friend on Discord "I told Jarvis to do that":
     nothing (if he woke at all: "ignored: talking about me").
 24. "Hey Jarvis" then a mumble: "Say again?", and he takes the answer
-    without the wake word for 8 s. "Hey Jarvis" alone: "Yes, boss?".
+    without the wake word. "Hey Jarvis" alone: "Yes, boss?".
+24a. Conversation: "Hey Jarvis, what's running?", then (no wake word)
+    "and the server?", "what about the tests?": each answered. The tray
+    tooltip says "in a conversation", the Ears tab "listening
+    (conversation…)". Mid-conversation say "hold on babe" and "nah I was
+    talking to Dale": ignored (Debug log: "ignored: talking to someone
+    else"), the next question still answered. Have someone else talk:
+    "ignored: another voice". Say "that's all" (or "fuck off", "later
+    Jarvis"): a soft chime, "conversation closed: dismissed", and talk
+    without the wake word is ignored again. Start another and say nothing
+    for 20 s after he finishes: "conversation closed: idle". Ask something
+    he can fully handle ("is the server up?"): he may end it himself
+    ("conversation closed: the brain ended it"), never right after asking
+    you something. While he answers in a conversation, talk over him
+    (not "hold up"): nothing is captured; "hold up" stops him and the
+    conversation stays open. A session finishing mid-conversation is
+    announced only after it closes.
 25. During a long brief, "hold up" (or "Jarvis, stop"): he stops
     mid-sentence and listens. "Hey Jarvis, never mind" while he talks:
     he stops and says nothing.

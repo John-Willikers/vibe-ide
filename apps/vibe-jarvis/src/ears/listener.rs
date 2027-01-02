@@ -11,6 +11,7 @@ use tokio::sync::mpsc::UnboundedSender;
 use vibe_client::jarvis::EarsState;
 use vibe_voice::{AudioSource, Recorder};
 
+use super::conversation::Close;
 use super::engines::{Engines, Phrase, Stt, VoiceCheck, Wake};
 use super::enroll::Voiceprint;
 use super::ring::{Ring, samples};
@@ -22,8 +23,8 @@ pub type MicFn = Arc<dyn Fn(&str) -> Box<dyn AudioSource> + Send + Sync>;
 /// Whether Jarvis is talking right now.
 pub type SpeakingFn = Arc<dyn Fn() -> bool + Send + Sync>;
 
-/// A follow-up window waits this long for him to start talking (the
-/// question he asked); then it opens anyway.
+/// Listening again (a follow-up window, a conversation's next turn)
+/// waits this long for him to start talking; then it opens anyway.
 const SPEECH_GRACE: Duration = Duration::from_millis(500);
 
 /// A microphone lost this long is tried every [`LONG_GONE_RETRY`].
@@ -92,6 +93,9 @@ pub enum EarsEvent {
     Heard(Utterance),
     /// The follow-up window opened (true) or closed (false).
     FollowUp(bool),
+    /// The listener closed the conversation (idle, the microphone went,
+    /// enrolling): [`Control::conversation`] is already false.
+    ConversationClosed(Close),
     /// Barge-in: the user said `phrase` while he talked (their voice, by
     /// `voice`): stop talking. A wake phrase is followed by an utterance.
     Barge { phrase: Phrase, voice: VoiceScore },
@@ -108,8 +112,10 @@ pub enum Trigger {
     Wake(Phrase),
     /// The push-to-talk hotkey (or the panel's button).
     Hotkey,
-    /// Talk in the follow-up window, after he asked something.
+    /// Talk in the follow-up window, after he spoke up on his own.
     FollowUp,
+    /// Talk in a conversation (no wake word needed).
+    Conversation,
 }
 
 /// An utterance heard: what was said, how sure the recognizer is.
@@ -126,6 +132,9 @@ pub struct Utterance {
     pub secs: f32,
     /// How much it sounds like the user's voiceprint.
     pub voice: VoiceScore,
+    /// Heard in a conversation in the user's voice: a turn is in progress
+    /// ([`Control::turns`]); the async side ends it ([`Control::end_turn`]).
+    pub turn: bool,
 }
 
 /// The voice check's outcome.
@@ -162,6 +171,13 @@ struct Capture {
     /// The end of the last voiced frame.
     last_voiced: u64,
     speech_before: bool,
+    /// The deadline it was heard under (a follow-up window's, a
+    /// conversation's quiet spell): kept when the line isn't the user's.
+    prev_until: Option<u64>,
+    /// He was talking when it started (a barge-in, the hotkey): its
+    /// second of silence counts from when he stops. Otherwise his starting
+    /// to talk ends it (never his own voice in a line).
+    over_him: bool,
 }
 
 /// Learning the user's voice.
@@ -177,14 +193,18 @@ enum Mode {
     Sleeping,
     Capture(Capture),
     Enrolling(Enrolling),
-    /// Listening for an answer without the wake word, until `until`
-    /// (ring position).
-    FollowUp {
-        until: u64,
+    /// Listening without the wake word: a follow-up window, or a
+    /// conversation ([`Control::conversation`]). Until `until` (ring
+    /// position; `None`: no deadline yet, a turn is going on), pushed back
+    /// while he talks: the quiet is counted from when he stops.
+    Open {
+        until: Option<u64>,
+        open_for: Duration,
     },
 }
 
-/// A follow-up asked for ([`Control::follow_up`]).
+/// Listening again asked for ([`Control::follow_up`]): a follow-up window
+/// or a conversation's next turn.
 #[derive(Debug, Clone, Copy)]
 pub struct FollowUpRequest {
     /// When it was asked for.
@@ -194,6 +214,9 @@ pub struct FollowUpRequest {
     /// He was seen talking since.
     pub spoke: bool,
 }
+
+/// A conversation's quiet spell when none is set.
+pub const DEFAULT_IDLE: Duration = Duration::from_secs(20);
 
 /// [`Control::enroll`]: start.
 pub const ENROLL_START: u8 = 1;
@@ -221,9 +244,19 @@ pub struct Control {
     pub voiceprint: Mutex<Option<Vec<f32>>>,
     /// [`ENROLL_START`] / [`ENROLL_CANCEL`], taken by the thread.
     pub enroll: AtomicU8,
-    /// He asked something: once he's done talking, listen for the
-    /// answer without the wake word.
+    /// Once he's done talking, listen without the wake word for
+    /// `open_for` (a follow-up window; in a conversation, its quiet spell).
     pub follow_up: Mutex<Option<FollowUpRequest>>,
+    /// A conversation is open: everything the user says is taken without
+    /// the wake word. Opened and closed by the async side; the listener
+    /// closes it when it goes quiet ([`EarsEvent::ConversationClosed`]).
+    pub conversation: AtomicBool,
+    /// How long a conversation stays open without a word from the user
+    /// (ms; 0: [`DEFAULT_IDLE`]).
+    pub conversation_idle_ms: AtomicU64,
+    /// Conversation turns in progress: lines in the user's voice being
+    /// acted on (the quiet spell doesn't run out meanwhile).
+    pub turns: AtomicU32,
     /// Unix milliseconds of the last voiced 20 ms frame (anyone talking,
     /// wake word or not); 0: none yet. See [`Control::voice_active`].
     pub last_voice_ms: AtomicU64,
@@ -263,7 +296,7 @@ impl Control {
     /// Barge-in's voice threshold: a bit under the usual one (a "hold up"
     /// is short, its score noisier).
     fn barge_threshold(&self) -> f32 {
-        f32::from_bits(self.voice_threshold.load(Ordering::SeqCst)) * BARGE_FACTOR
+        self.voice_threshold() * BARGE_FACTOR
     }
 
     /// Listen for an answer for `open_for` once he's done talking.
@@ -278,6 +311,58 @@ impl Control {
     /// Drop a follow-up asked for (dismissed).
     pub fn cancel_follow_up(&self) {
         *self.follow_up.lock().unwrap_or_else(|e| e.into_inner()) = None;
+    }
+
+    pub fn in_conversation(&self) -> bool {
+        self.conversation.load(Ordering::SeqCst)
+    }
+
+    /// Open a conversation; true when it wasn't open.
+    pub fn open_conversation(&self) -> bool {
+        !self.conversation.swap(true, Ordering::SeqCst)
+    }
+
+    /// Close the conversation; true when it was open.
+    pub fn close_conversation(&self) -> bool {
+        let was = self.conversation.swap(false, Ordering::SeqCst);
+        if was {
+            self.cancel_follow_up();
+        }
+        // No turn outlives its conversation (a line dropped on the way
+        // would hold the next one's quiet spell forever).
+        self.turns.store(0, Ordering::SeqCst);
+        was
+    }
+
+    /// A turn is over ([`Utterance::turn`]).
+    pub fn end_turn(&self) {
+        let mut n = self.turns.load(Ordering::SeqCst);
+        while n > 0 {
+            match self
+                .turns
+                .compare_exchange(n, n - 1, Ordering::SeqCst, Ordering::SeqCst)
+            {
+                Ok(_) => break,
+                Err(now) => n = now,
+            }
+        }
+    }
+
+    fn voice_threshold(&self) -> f32 {
+        f32::from_bits(self.voice_threshold.load(Ordering::SeqCst))
+    }
+
+    pub fn set_conversation_idle(&self, idle: Duration) {
+        self.conversation_idle_ms
+            .store(idle.as_millis() as u64, Ordering::SeqCst);
+    }
+
+    /// A conversation's quiet spell.
+    pub fn conversation_idle(&self) -> Duration {
+        match self.conversation_idle_ms.load(Ordering::SeqCst) {
+            0 => DEFAULT_IDLE,
+            ms => Duration::from_millis(ms),
+        }
     }
 
     pub fn voiceprint(&self) -> Option<Vec<f32>> {
@@ -329,6 +414,8 @@ pub struct Listener {
     /// Unvoiced frames in a row.
     quiet_frames: usize,
     mode: Mode,
+    /// [`Control::conversation`] as last seen.
+    in_conv: bool,
 }
 
 impl Listener {
@@ -358,6 +445,7 @@ impl Listener {
             voiced: std::collections::VecDeque::with_capacity(VOICED_KEPT),
             quiet_frames: 0,
             mode: Mode::Sleeping,
+            in_conv: false,
         })
     }
 
@@ -483,6 +571,7 @@ impl Listener {
             log::warn!("ears: lost the microphone: {why}");
             self.debug("lost the microphone", why);
             self.mode = Mode::Sleeping;
+            self.end_conversation(Close::MicLost);
             // A push-to-talk pressed now isn't kept for when it's back.
             self.control.listen_now.store(false, Ordering::SeqCst);
             self.set_state(EarsState::MicLost, why);
@@ -533,6 +622,7 @@ impl Listener {
             ENROLL_START => {
                 self.debug("enrolling: listening to the user's voice", "");
                 self.control.listen_now.store(false, Ordering::SeqCst);
+                self.end_conversation(Close::Enrolling);
                 self.set_state(EarsState::Enrolling, "");
                 self.mode = Mode::Enrolling(Enrolling {
                     audio: Vec::new(),
@@ -548,6 +638,25 @@ impl Listener {
             }
             _ => {}
         }
+        // Opened or closed on the async side.
+        let conv = self.control.in_conversation();
+        if conv != self.in_conv {
+            self.in_conv = conv;
+            match self.mode {
+                Mode::Sleeping | Mode::Open { .. } if conv => {
+                    self.mode = Mode::Open {
+                        until: None,
+                        open_for: self.control.conversation_idle(),
+                    };
+                }
+                Mode::Open { .. } => self.mode = Mode::Sleeping,
+                _ => {}
+            }
+        }
+        if let Mode::Open { until, open_for } = self.mode {
+            self.open(until, open_for, spotted, &frames);
+            return;
+        }
         match &mut self.mode {
             Mode::Sleeping => {
                 if self.control.listen_now.swap(false, Ordering::SeqCst) {
@@ -556,33 +665,11 @@ impl Listener {
                     self.capture(Trigger::Hotkey, start, false, false);
                 } else if let Some(p) = spotted {
                     self.spotted(p);
-                } else {
-                    self.maybe_open_follow_up();
+                } else if let Some(open_for) = self.listen_request() {
+                    self.open_window(open_for);
                 }
             }
-            Mode::FollowUp { until } => {
-                let until = *until;
-                let onset = frames.iter().find(|(v, _)| *v).map(|&(_, end)| end);
-                if self.control.listen_now.swap(false, Ordering::SeqCst) {
-                    self.emit(EarsEvent::FollowUp(false));
-                    self.debug("push-to-talk: listening", "");
-                    let start = self.ring.back(0.3);
-                    self.capture(Trigger::Hotkey, start, false, false);
-                } else if let Some(p) = spotted.filter(|p| p.wakes()) {
-                    self.emit(EarsEvent::FollowUp(false));
-                    self.spotted(p);
-                } else if let Some(end) = onset {
-                    // The answer: hear it from a moment before it started.
-                    self.emit(EarsEvent::FollowUp(false));
-                    self.debug("follow-up: hearing an answer", "");
-                    let start = end.saturating_sub(FRAME as u64 + samples(0.3) as u64);
-                    self.capture(Trigger::FollowUp, start, true, false);
-                } else if self.ring.end() >= until {
-                    self.mode = Mode::Sleeping;
-                    self.emit(EarsEvent::FollowUp(false));
-                    self.debug("follow-up: nobody answered, back to sleep", "");
-                }
-            }
+            Mode::Open { .. } => {}
             Mode::Capture(c) => {
                 c.stt.push(chunk);
                 if let Some(&(_, end)) = frames.iter().rev().find(|(v, _)| *v) {
@@ -590,6 +677,18 @@ impl Listener {
                     c.last_voiced = end;
                 }
                 let now = self.ring.end();
+                let speaking = (self.speaking)();
+                if speaking && !c.over_him {
+                    // He started talking over the line: it ends here (his
+                    // voice is never part of one).
+                    self.debug("he started talking: the line ends there", "");
+                    self.finish();
+                    return;
+                }
+                // A barge-in: its second of silence starts when he stops.
+                if c.speech && speaking {
+                    c.last_voiced = now;
+                }
                 let len = now.saturating_sub(c.start);
                 let silent = now.saturating_sub(c.last_voiced);
                 let done = if c.speech {
@@ -618,26 +717,27 @@ impl Listener {
         }
     }
 
-    /// A follow-up asked for: open the window once he's done talking.
-    fn maybe_open_follow_up(&mut self) {
+    /// Listening again asked for, and he's done talking: how long for.
+    fn listen_request(&mut self) -> Option<Duration> {
         let speaking = (self.speaking)();
-        let open_for = {
-            let mut slot = self
-                .control
-                .follow_up
-                .lock()
-                .unwrap_or_else(|e| e.into_inner());
-            let Some(req) = slot.as_mut() else {
-                return;
-            };
-            req.spoke |= speaking;
-            if speaking || (!req.spoke && req.at.elapsed() < SPEECH_GRACE) {
-                return;
-            }
-            let open_for = req.open_for;
-            *slot = None;
-            open_for
-        };
+        let mut slot = self
+            .control
+            .follow_up
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let req = slot.as_mut()?;
+        req.spoke |= speaking;
+        if speaking || (!req.spoke && req.at.elapsed() < SPEECH_GRACE) {
+            return None;
+        }
+        let open_for = req.open_for;
+        *slot = None;
+        Some(open_for)
+    }
+
+    /// Open the follow-up window: `open_for` to answer without the wake
+    /// word.
+    fn open_window(&mut self, open_for: Duration) {
         self.debug(
             &format!(
                 "follow-up: listening {} s for an answer",
@@ -646,9 +746,112 @@ impl Listener {
             "",
         );
         self.emit(EarsEvent::FollowUp(true));
-        self.mode = Mode::FollowUp {
-            until: self.ring.end() + samples(open_for.as_secs_f32()) as u64,
+        self.mode = Mode::Open {
+            until: Some(self.ring.end() + samples(open_for.as_secs_f32()) as u64),
+            open_for,
         };
+    }
+
+    /// Listening without the wake word (a follow-up window, a
+    /// conversation): the user's talk is heard, his own never is (only a
+    /// barge-in phrase cuts in while he talks).
+    fn open(
+        &mut self,
+        mut until: Option<u64>,
+        mut open_for: Duration,
+        spotted: Option<Phrase>,
+        frames: &[(bool, u64)],
+    ) {
+        let now = self.ring.end();
+        let speaking = (self.speaking)();
+        if let Some(d) = self.listen_request() {
+            open_for = d;
+            until = Some(now + samples(d.as_secs_f32()) as u64);
+            self.debug(
+                &if self.in_conv {
+                    format!(
+                        "conversation: listening (closes after {} s without a word)",
+                        d.as_secs()
+                    )
+                } else {
+                    format!("follow-up: listening {} s for an answer", d.as_secs())
+                },
+                "",
+            );
+        }
+        // His own talk isn't quiet from the user: the spell counts from
+        // when he stops.
+        if speaking && until.is_some() {
+            until = Some(now + samples(open_for.as_secs_f32()) as u64);
+        }
+        self.mode = Mode::Open { until, open_for };
+        let window = !self.in_conv;
+        if self.control.listen_now.swap(false, Ordering::SeqCst) {
+            if window {
+                self.emit(EarsEvent::FollowUp(false));
+            }
+            self.debug("push-to-talk: listening", "");
+            let start = self.ring.back(0.3);
+            self.capture(Trigger::Hotkey, start, false, false);
+            return;
+        }
+        if let Some(p) = spotted.filter(|p| speaking || p.wakes()) {
+            // While he talks: a barge-in (listening goes on after it);
+            // else the wake word, heard as usual.
+            if !speaking && window {
+                self.emit(EarsEvent::FollowUp(false));
+            }
+            self.spotted(p);
+            return;
+        }
+        if speaking {
+            return;
+        }
+        // Before any new talk: someone else's talk (the TV) doesn't hold
+        // the conversation open. Not while a line of the user's is acted on.
+        let turns = self.control.turns.load(Ordering::SeqCst);
+        if until.is_some_and(|u| now >= u) && (window || turns == 0) {
+            self.expired(window, open_for);
+            return;
+        }
+        if let Some(&(_, end)) = frames.iter().find(|(v, _)| *v) {
+            // The user talks: hear it from a moment before it started.
+            let start = end.saturating_sub(FRAME as u64 + samples(0.3) as u64);
+            if window {
+                self.emit(EarsEvent::FollowUp(false));
+                self.debug("follow-up: hearing an answer", "");
+                self.capture(Trigger::FollowUp, start, true, false);
+            } else {
+                self.debug("conversation: hearing you", "");
+                self.capture(Trigger::Conversation, start, true, false);
+            }
+        }
+    }
+
+    /// The window or the conversation's quiet spell ran out.
+    fn expired(&mut self, window: bool, open_for: Duration) {
+        self.mode = Mode::Sleeping;
+        if window {
+            self.emit(EarsEvent::FollowUp(false));
+            self.debug("follow-up: nobody answered, back to sleep", "");
+        } else {
+            self.debug(
+                &format!(
+                    "conversation: {} s without a word from you, closing",
+                    open_for.as_secs()
+                ),
+                "",
+            );
+            self.end_conversation(Close::Idle);
+        }
+    }
+
+    /// Close the conversation from here (idle, the microphone went).
+    fn end_conversation(&mut self, why: Close) {
+        let was = std::mem::take(&mut self.in_conv);
+        if self.control.close_conversation() || was {
+            self.emit(EarsEvent::ConversationClosed(why));
+        }
     }
 
     /// Enough of the user's voice (or time's up): make the voiceprint.
@@ -776,6 +979,10 @@ impl Listener {
         };
         stt.push(&self.ring.since(start));
         self.set_state(EarsState::Hearing, "");
+        let prev_until = match self.mode {
+            Mode::Open { until, .. } => until,
+            _ => None,
+        };
         self.mode = Mode::Capture(Capture {
             trigger,
             start,
@@ -783,24 +990,58 @@ impl Listener {
             speech,
             last_voiced: self.ring.end(),
             speech_before,
+            prev_until,
+            over_him: (self.speaking)(),
         });
     }
 
-    /// The utterance is over: report it, back to sleep.
+    /// The utterance is over: report it, back to sleep (in a
+    /// conversation: listening on; a line in the user's voice is a turn,
+    /// the quiet spell set again when it's over; anyone else's keeps the
+    /// deadline it came under).
     fn finish(&mut self) {
         let Mode::Capture(mut c) = std::mem::replace(&mut self.mode, Mode::Sleeping) else {
             return;
         };
         self.set_state(EarsState::Listening, "");
         self.control.listen_now.store(false, Ordering::SeqCst);
+        let open_for = self.control.conversation_idle();
+        if self.in_conv {
+            self.mode = Mode::Open {
+                until: Some(self.ring.end() + samples(open_for.as_secs_f32()) as u64),
+                open_for,
+            };
+        }
         if !c.speech {
-            self.debug("nobody talked: back to sleep", "");
+            self.debug(
+                if self.in_conv {
+                    "nobody talked: still in the conversation"
+                } else {
+                    "nobody talked: back to sleep"
+                },
+                "",
+            );
             return;
         }
         let heard = c.stt.finish();
         let audio = self.ring.since(c.start);
         let secs = audio.len() as f32 / vibe_voice::SAMPLE_RATE as f32;
         let voice = self.voice_score(&audio);
+        let turn = self.in_conv
+            && match (&voice, c.trigger) {
+                (_, Trigger::Hotkey) => true,
+                (VoiceScore::Score(v), _) => *v >= self.control.voice_threshold(),
+                _ => false,
+            };
+        if self.in_conv {
+            if turn {
+                self.control.turns.fetch_add(1, Ordering::SeqCst);
+            }
+            self.mode = Mode::Open {
+                until: if turn { None } else { c.prev_until },
+                open_for,
+            };
+        }
         self.emit(EarsEvent::Heard(Utterance {
             trigger: c.trigger,
             text: heard.text,
@@ -808,6 +1049,7 @@ impl Listener {
             speech_before: c.speech_before,
             secs,
             voice,
+            turn,
         }));
     }
 }

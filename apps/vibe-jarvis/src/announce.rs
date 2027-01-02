@@ -308,6 +308,10 @@ pub struct Env {
     pub away: bool,
     /// He was told to go quiet (the wake word is muted).
     pub muted: bool,
+    /// He's in a conversation with the user: like the user talking, not
+    /// now (unless they asked, "what you got?"); it all waits till it
+    /// closes.
+    pub conversation: bool,
 }
 
 /// Why he kept quiet ([`Action::Summary`]).
@@ -483,7 +487,7 @@ impl Desk {
             self.chimed = false;
             return Action::Idle;
         }
-        if env.busy {
+        if env.busy || (env.conversation && !self.asked) {
             return Action::Idle;
         }
         if let Some(since) = self.held_since {
@@ -819,6 +823,7 @@ impl crate::app::Jarvis {
             voices,
             away,
             muted,
+            conversation: self.in_conversation(),
         }
     }
 
@@ -872,6 +877,8 @@ impl crate::app::Jarvis {
         } else if env.muted {
             let until = self.hub.status().ears.muted_until_ms;
             format!("I'm muted till {}", crate::context::clock(until))
+        } else if env.conversation {
+            "we're talking (it waits till the conversation's over)".to_string()
         } else {
             String::new()
         };
@@ -1115,6 +1122,7 @@ mod tests {
         voices: false,
         away: false,
         muted: false,
+        conversation: false,
     };
     const TALK: Env = Env {
         voices: true,
@@ -1165,6 +1173,26 @@ mod tests {
         assert_eq!(d.step(120_000, TALK), Action::Chime);
         assert_eq!(said(d.step(120_500, QUIET)), "s2");
         assert_eq!(d.last().unwrap().1, 120_500);
+    }
+
+    #[test]
+    fn an_open_conversation_is_like_the_user_talking() {
+        let mut d = Desk::default();
+        let talking = Env {
+            conversation: true,
+            ..QUIET
+        };
+        d.push(item(Kind::Done, "s1", 0));
+        // Queued while they talk, however long...
+        for t in [1_000, 60_000, 10 * 60_000] {
+            assert_eq!(d.step(t, talking), Action::Idle, "at {t}");
+        }
+        // ...said once it closes.
+        assert_eq!(said(d.step(10 * 60_000 + 1, QUIET)), "s1");
+        // "What you got?" in the conversation: out with it.
+        d.push(item(Kind::Done, "s2", 0));
+        d.resume();
+        assert_eq!(said(d.step(11 * 60_000, talking)), "s2");
     }
 
     #[test]

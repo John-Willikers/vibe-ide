@@ -84,6 +84,38 @@ const DISMISS: [&[&str]; 11] = [
     &["wasn't", "talking", "to", "you"],
 ];
 
+/// Done talking ("that's all", "thanks, that's it"): like [`DISMISS`],
+/// but only when there's little else (one more word).
+const DONE: [&[&str]; 13] = [
+    &["that's", "all"],
+    &["that'll", "be", "all"],
+    &["thanks", "that's", "it"],
+    &["thank", "you", "that's", "it"],
+    &["that's", "it", "for", "now"],
+    &["that's", "all", "for", "now"],
+    &["we're", "good"],
+    &["we're", "done"],
+    &["i'm", "done"],
+    &["i'm", "good", "thanks"],
+    &["catch", "you", "later"],
+    &["see", "you", "later"],
+    &["peace", "out"],
+];
+
+/// Signing off to him by name ("later Jarvis", "thanks Jarvis"): the end
+/// of a conversation ([`sign_off`]).
+const SIGN_OFF: [&[&str]; 9] = [
+    &["later", "jarvis"],
+    &["laters", "jarvis"],
+    &["bye", "jarvis"],
+    &["goodbye", "jarvis"],
+    &["thanks", "jarvis"],
+    &["thank", "you", "jarvis"],
+    &["cheers", "jarvis"],
+    &["see", "you", "jarvis"],
+    &["see", "ya", "jarvis"],
+];
+
 const STOP: [&[&str]; 10] = [
     &["stop"],
     &["stop", "talking"],
@@ -176,13 +208,31 @@ pub fn command(text: &str) -> Option<Command> {
     if UNMUTE.iter().any(|p| is(&w, p, 2)) {
         return Some(Command::Unmute);
     }
-    if DISMISS.iter().any(|p| is(&w, p, 2)) {
+    if DISMISS.iter().any(|p| is(&w, p, 2)) || DONE.iter().any(|p| is(&w, p, 1)) {
         return Some(Command::Dismiss);
     }
     if STOP.iter().any(|p| is(&w, p, 1)) {
         return Some(Command::Stop);
     }
     None
+}
+
+/// `text` (the whole transcript, wake phrase and all) signs off to him by
+/// name: "later Jarvis", "thanks Jarvis". Only a conversation's end: out
+/// of one, "hey Jarvis" in front of it is a call (and "later" holds what
+/// he brought up).
+pub fn sign_off(text: &str) -> bool {
+    let w: Vec<String> = words(text)
+        .into_iter()
+        .filter(|x| {
+            !matches!(
+                x.as_str(),
+                "ok" | "okay" | "alright" | "oh" | "well" | "boss"
+            )
+        })
+        .map(|x| if is_jarvis(&x) { "jarvis".into() } else { x })
+        .collect();
+    SIGN_OFF.iter().any(|p| is(&w, p, 1))
 }
 
 /// What the user says about what he brought up on his own.
@@ -405,6 +455,17 @@ mod tests {
     fn commands() {
         use Command::*;
         assert_eq!(command("Fuck off"), Some(Dismiss));
+        assert_eq!(command("That's all"), Some(Dismiss));
+        assert_eq!(command("Thanks, that's it."), Some(Dismiss));
+        assert_eq!(command("Okay we're good"), Some(Dismiss));
+        assert_eq!(command("Alright, I'm done"), Some(Dismiss));
+        assert_eq!(command("That's all the tests are doing"), None);
+        assert_eq!(command("Yeah that's it"), None);
+        assert!(sign_off("Later Jarvis"));
+        assert!(sign_off("Okay thanks Jarvis."));
+        assert!(sign_off("Alright later jervis"));
+        assert!(!sign_off("Later"));
+        assert!(!sign_off("Thanks Jarvis what's running on the server"));
         assert_eq!(command("Oh never mind"), Some(Dismiss));
         assert_eq!(command("Nevermind"), Some(Dismiss));
         assert_eq!(command("Hold up"), Some(Stop));
