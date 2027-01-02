@@ -17,6 +17,9 @@ local-whisper = ["dep:whisper-rs"]
 # shared libraries next to the binaries; src/streaming.rs loads them at
 # runtime (never linked).
 streaming = ["dep:libloading"]
+# Offline text-to-speech (src/tts.rs): sherpa-onnx's offline TTS API for
+# Kokoro, through the same runtime-loaded libraries as `streaming`.
+tts = ["streaming"]
 # Cloud live dictation (src/cloud.rs): a WebSocket to a hosted real-time
 # speech-to-text model (OpenRouter's Realtime API, or AssemblyAI directly).
 # TLS follows ureq's split below: the OS stack on Windows/macOS, rustls on
@@ -79,3 +82,11 @@ required-features = ["cloud"]
 [[test]]
 name = "cloud_mock"
 required-features = ["cloud"]
+
+[[example]]
+name = "tts_say"
+required-features = ["tts"]
+
+[[example]]
+name = "ears_probe"
+required-features = ["streaming"]

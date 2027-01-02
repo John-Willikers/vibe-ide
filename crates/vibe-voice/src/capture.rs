@@ -115,6 +115,8 @@ struct Pipeline {
     mono: Vec<f32>,
     out: Vec<f32>,
     max_samples: usize,
+    /// Samples taken by [`Recorder::drain`] so far (no longer in `out`).
+    drained: usize,
 }
 
 fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -131,6 +133,7 @@ impl AudioSink {
                     mono: Vec::new(),
                     out: Vec::with_capacity(max_samples.min(SAMPLE_RATE as usize * 60)),
                     max_samples,
+                    drained: 0,
                 }),
                 level: AtomicU32::new(0),
                 captured: AtomicU64::new(0),
@@ -184,7 +187,7 @@ impl AudioSink {
         }
         self.shared
             .captured
-            .store(p.out.len() as u64, Ordering::Relaxed);
+            .store((p.drained + p.out.len()) as u64, Ordering::Relaxed);
     }
 
     /// Reports a stream error (e.g. the device was unplugged). The first
@@ -204,6 +207,16 @@ impl AudioSink {
             .get(start.min(p.out.len())..)
             .unwrap_or_default()
             .to_vec()
+    }
+
+    /// Takes the samples captured since the last drain (always-on
+    /// capture: the buffer never fills while it is drained).
+    fn drain(&self) -> Vec<f32> {
+        let mut p = lock(&self.shared.pipeline);
+        let out = std::mem::take(&mut p.out);
+        p.drained += out.len();
+        self.shared.full.store(false, Ordering::Relaxed);
+        out
     }
 
     fn take_recording(&self) -> Recording {
@@ -369,6 +382,15 @@ impl Recorder {
     /// recording continues (live transcription).
     pub fn snapshot(&self, start: usize) -> Vec<f32> {
         self.sink.snapshot(start)
+    }
+
+    /// Takes the mono 16 kHz audio captured since the last call, for
+    /// always-on listening: drained often enough, the recording never
+    /// reaches its maximum duration (which then only bounds how much piles
+    /// up between two drains). Don't mix with [`snapshot`](Self::snapshot)
+    /// (its offsets count from the last drain).
+    pub fn drain(&self) -> Vec<f32> {
+        self.sink.drain()
     }
 
     /// A handle for reading the audio from another thread while recording
@@ -836,6 +858,24 @@ mod tests {
         assert_eq!(rec.samples().len(), 1600);
         sink.push(&[0.1; 4800], 1, 48_000);
         assert!(sink.snapshot(0).is_empty());
+    }
+
+    #[test]
+    fn draining_takes_new_audio_and_never_fills() {
+        let tone = ToneSource {
+            duration: Some(Duration::from_millis(300)),
+            realtime: false,
+            sample_rate: 16_000,
+            ..ToneSource::default()
+        };
+        let rec = Recorder::start_with_source(Box::new(tone), Duration::from_millis(200)).unwrap();
+        wait_until(|| rec.limit_reached());
+        let first = rec.drain();
+        assert_eq!(first.len(), 3200);
+        assert!(!rec.limit_reached());
+        assert!(rec.drain().is_empty());
+        assert_eq!(rec.meter().captured_samples(), 3200);
+        rec.cancel();
     }
 
     #[test]

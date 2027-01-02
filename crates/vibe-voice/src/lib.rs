@@ -23,14 +23,23 @@ pub mod cloud;
 mod config;
 mod cpal_source;
 pub mod dsp;
+pub mod elevenlabs;
 mod error;
+#[cfg(feature = "tts")]
+pub mod g2p;
 pub mod job;
+#[cfg(feature = "streaming")]
+pub mod kws;
 pub mod live;
 pub mod models;
 mod recording;
 #[cfg(feature = "streaming")]
+pub mod speaker_id;
+#[cfg(feature = "streaming")]
 pub mod streaming;
 mod transcribe;
+#[cfg(feature = "tts")]
+pub mod tts;
 #[cfg(feature = "local-whisper")]
 mod whisper;
 

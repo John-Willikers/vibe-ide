@@ -182,6 +182,8 @@ fn turns_assemble_into_the_final_text() {
         push_until(&mut s, "Hey Claude, fix the worktree. then open a"),
         "Hey Claude, fix the worktree. then open a"
     );
+    // A turn in progress: not the end of the speaker's turn.
+    assert!(!s.turn_ended());
     assert!(s.begun());
     let t = Instant::now();
     let text = s.finish().unwrap();
@@ -363,6 +365,7 @@ fn scribe_segments_assemble_into_the_final_text() {
         push_until(&mut s, "Hey Claude, fix the worktree. then open"),
         "Hey Claude, fix the worktree. then open"
     );
+    assert!(!s.turn_ended());
     assert!(s.begun());
     let t = Instant::now();
     assert_eq!(

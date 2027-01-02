@@ -43,7 +43,6 @@ use gpui_component::{
     h_flex,
     resizable::{h_resizable, resizable_panel},
     spinner::Spinner,
-    tooltip::Tooltip,
     v_flex,
 };
 use gpui_kit_assets::IconName as Lucide;
@@ -462,6 +461,39 @@ impl PlanView {
             });
         })
         .detach();
+    }
+
+    /// Select Plan thread `id` (Jarvis started or talked to it).
+    pub fn select(&mut self, id: String, cx: &mut Context<Self>) {
+        self.select_thread(id, cx);
+    }
+
+    /// The selected Plan thread's id.
+    pub fn selected_thread(&self) -> Option<&str> {
+        self.selected.as_deref()
+    }
+
+    /// Why a Jarvis follow mustn't change what this tab shows (a dialog,
+    /// a draft being edited, a reply being typed: switching threads or
+    /// leaving the project would lose it).
+    pub fn busy_reason(&self, cx: &gpui::App) -> Option<String> {
+        if self.new_idea.is_some() {
+            return Some("the New idea dialog is open".into());
+        }
+        if self.editor.is_some() {
+            return Some("a draft is being edited".into());
+        }
+        if self.ending.is_some() || self.page.is_some() {
+            return Some("a dialog is open in the Plan tab".into());
+        }
+        if self
+            .chats
+            .values()
+            .any(|c| c.read(cx).composer().read(cx).has_content(cx))
+        {
+            return Some("a Plan thread reply is being typed".into());
+        }
+        None
     }
 
     /// Show Plan thread `id`: its chat in the middle, its drafts on the
@@ -885,6 +917,7 @@ impl PlanView {
             let selected = self.selected.as_deref() == Some(t.id.as_str());
             let showing = self.shown_chat.as_deref() == Some(t.id.as_str());
             let id = t.id.clone();
+            let tip_id = t.id.clone();
             let end_id = t.id.clone();
             let tone = session_logic::status_tone(&t.status);
             let tip: SharedString = session_logic::status_label(&t.status).into();
@@ -907,7 +940,10 @@ impl PlanView {
                     })
                     .when(!selected, |el| el.hover(|st| st.bg(theme.secondary_hover)))
                     .when(showing, |el| el.border_l_2().border_color(theme.primary))
-                    .tooltip(move |window, cx| Tooltip::new(tip.clone()).build(window, cx))
+                    // With Jarvis running, the thread's gist card too.
+                    .tooltip(move |window, cx| {
+                        crate::jarvis_panel::session_tooltip(&tip_id, tip.clone(), window, cx)
+                    })
                     .on_click(cx.listener(move |this, _, _, cx| this.select_thread(id.clone(), cx)))
                     .child(status_dot(tone, cx))
                     .child(

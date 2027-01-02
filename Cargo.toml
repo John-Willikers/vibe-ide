@@ -80,6 +80,7 @@ vibe-plan = { path = "crates/vibe-plan" }
 vibe-ipc = { path = "crates/vibe-ipc" }
 vibe-plugin = { path = "crates/vibe-plugin" }
 vibe-page = { path = "crates/vibe-page" }
+vibe-client = { path = "crates/vibe-client" }
 vibed = { path = "apps/vibed" }
 toml = "=1.2.3"
 # Comment-preserving edits of config.toml (already in the tree via toml).

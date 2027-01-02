@@ -2,6 +2,8 @@ Vibe IDE - https://github.com/John-Willikers/vibe-ide
 
 vibe-gui              the desktop app
 vibed (vibed.exe)     the daemon for local mode
+vibe-jarvis           Jarvis, a tray assistant that watches your hosts
+                      (Windows; optional, starts with Windows once run)
 vibed-linux-x86_64,   the daemon for Linux servers; vibe-gui uploads the
 vibed-linux-aarch64   right one for you (keep them next to vibe-gui)
 plugins/              first-party plugins (Unity); the local vibed installs

@@ -1,0 +1,23 @@
+[package]
+name = "vibe-client"
+version.workspace = true
+edition.workspace = true
+authors.workspace = true
+license.workspace = true
+description = "How Vibe IDE's apps reach vibed: connection targets, saved hosts, connect and handshake (no UI)"
+
+[dependencies]
+anyhow.workspace = true
+async-channel.workspace = true
+dirs.workspace = true
+log.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+tokio.workspace = true
+vibe-config.workspace = true
+vibe-ipc.workspace = true
+vibe-proto.workspace = true
+vibe-transport.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true

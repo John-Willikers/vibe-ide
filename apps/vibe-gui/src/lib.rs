@@ -26,6 +26,7 @@
 //!   [`palette`]: the command palette and file finder;
 //! - [`updates`]: new builds from the server, the update pill and install;
 //! - [`feedback`]: the Send feedback view (an issue on the Vibe IDE repo);
+//! - [`jarvis_panel`]: the Jarvis tray app's panel (over its local pipe);
 //! - [`ssh_keys`]: key setup (install a key on a password-only ssh host);
 //!   [`key_setup_dialog`]: its Set up key login dialog.
 
@@ -48,6 +49,7 @@ pub mod fonts;
 pub mod host_picker;
 pub mod html_demo;
 pub mod html_view;
+pub mod jarvis_panel;
 pub mod key_setup_dialog;
 pub mod logging;
 pub mod logic;

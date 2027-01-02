@@ -1,0 +1,87 @@
+[package]
+name = "vibe-jarvis"
+version.workspace = true
+edition.workspace = true
+authors.workspace = true
+license.workspace = true
+description = "Jarvis: a tray app that watches every Vibe IDE host and answers questions about them"
+
+[lib]
+path = "src/lib.rs"
+
+[[bin]]
+name = "vibe-jarvis"
+path = "src/main.rs"
+
+[dependencies]
+anyhow.workspace = true
+async-channel.workspace = true
+# Screenshots for Claude (MCP image content is base64).
+base64 = "=0.22.1"
+clap.workspace = true
+# Playing speech (the system's audio output).
+cpal.workspace = true
+dirs.workspace = true
+env_logger.workspace = true
+# Screenshots: scaled down (long side at most 1280 px) and encoded as PNG,
+# or JPEG when smaller (the same image crate the GUI uses).
+image = { version = "=0.25.10", default-features = false, features = ["png", "jpeg"] }
+# Context snapshot times (America/Chicago).
+jiff.workspace = true
+log.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+tokio.workspace = true
+# Stream-json parsing of the brain's `claude` (the chat driver's parser).
+vibe-agent.workspace = true
+# Targets, saved hosts, connect, and the Jarvis pipe's messages.
+vibe-client.workspace = true
+# `find_command`: how sessions and Setup find `claude`.
+vibe-core.workspace = true
+vibe-ipc.workspace = true
+vibe-proto.workspace = true
+vibe-transport.workspace = true
+# Kokoro (sherpa-onnx offline TTS) and the ears (keyword spotting, speaker
+# embeddings, the streaming recognizer, the cloud streaming models of live
+# dictation); no Whisper.
+vibe-voice = { path = "../../crates/vibe-voice", default-features = false, features = ["tts", "cloud"] }
+
+# The tray icon, menu, toasts, the Ask box (plain Win32), window control
+# (list_windows / window: EnumWindows, ShowWindow, DWM cloaking), computer
+# use (GDI capture, SendInput, the DPI of the capture thread), start with
+# Windows (HKCU Run key), the single-instance mutex and the log file.
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "=0.61.2", features = [
+    "Win32_Foundation",
+    "Win32_Graphics_Dwm",
+    "Win32_Graphics_Gdi",
+    "Win32_Security",
+    "Win32_Storage_Xps",
+    "Win32_System_Console",
+    "Win32_System_LibraryLoader",
+    "Win32_System_Registry",
+    "Win32_System_StationsAndDesktops",
+    "Win32_System_SystemInformation",
+    "Win32_System_Threading",
+    "Win32_UI_HiDpi",
+    "Win32_UI_Input_KeyboardAndMouse",
+    "Win32_UI_Shell",
+    "Win32_UI_WindowsAndMessaging",
+] }
+# Computer use: UI Automation's IsPassword on the focused control (COM,
+# which windows-sys doesn't wrap).
+windows = { version = "=0.61.3", features = [
+    "Win32_System_Com",
+    "Win32_UI_Accessibility",
+] }
+
+[dev-dependencies]
+tempfile.workspace = true
+# The cloud speech-to-text mock (tests/ears_cloud.rs): vibe-voice's client
+# already has it, with the same features.
+tungstenite = { version = "=0.29.0", default-features = false, features = ["handshake"] }
+
+# In-process daemons for the host-pool tests (the daemon is unix-only).
+[target.'cfg(unix)'.dev-dependencies]
+vibed.workspace = true
+libc.workspace = true

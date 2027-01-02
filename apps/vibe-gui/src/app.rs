@@ -35,13 +35,15 @@ use vibe_proto::{ClientMsg, ProjectInfo, ServerMsg};
 use crate::app_settings;
 use crate::backend::{Backend, BootstrapMode, ConnectOptions, Connection, Welcome};
 use crate::bootstrap::Step;
-use crate::cli::Target;
+use crate::cli::{OpenProject, Target};
 use crate::commands as cmds;
 use crate::dev_drive_dialog::{DevDriveDialog, DevDriveEvent};
 use crate::events::{self, EventBatch};
 use crate::feedback::{FeedbackEvent, FeedbackView};
 use crate::host_picker::{HostPicker, HostPickerEvent};
+use crate::jarvis_panel::{JarvisCenter, JarvisEvent};
 use crate::logic::hosts;
+use crate::logic::jarvis_follow::{self as follow_rules, OpenSource};
 use crate::logic::keymap::Command;
 use crate::move_project::{MoveCenter, MoveEvent};
 use crate::notify::{NotifyCenter, NotifyEvent};
@@ -64,6 +66,10 @@ const INDEX_REFRESH: Duration = Duration::from_millis(150);
 /// Id type of the hub's toasts (one per link: a newer one about the same
 /// session replaces the older).
 struct HubToast;
+
+/// Id type of the "Jarvis started X — Show" notices (one per target: a
+/// later follow of the same thing replaces it).
+struct JarvisFollowToast;
 
 /// What fills the window below the top bar.
 #[derive(Debug, Clone)]
@@ -95,6 +101,9 @@ pub struct VibeApp {
     rt: Handle,
     /// `None` while the host picker is shown.
     target: Option<Target>,
+    /// A project to open once connected (`--project`, Jarvis), and who
+    /// asked (a follow never brings the window forward).
+    pending_open: Option<(OpenProject, OpenSource)>,
     vibed: PathBuf,
     screen: Screen,
     link: Link,
@@ -161,6 +170,10 @@ pub struct VibeApp {
     notify: Entity<NotifyCenter>,
     /// The bell's drop-down is open.
     notify_panel: bool,
+    /// The Jarvis tray app's panel (shown while Jarvis runs).
+    jarvis: Entity<JarvisCenter>,
+    /// The Jarvis drop-down is open.
+    jarvis_panel: bool,
     /// The Dev Drive wizard, when open ([`Command::SetUpDevDrive`]).
     dev_drive: Option<(Entity<DevDriveDialog>, gpui::Subscription)>,
     /// The "Move to…" dialog ([`crate::move_project::open`]).
@@ -173,9 +186,12 @@ pub struct VibeApp {
 
 impl VibeApp {
     /// `target`: from the command line; `None` opens the host picker.
+    /// `open`: `--project` (and its session options), opened once
+    /// connected; without a target it's on this computer.
     pub fn new(
         rt: Handle,
         target: Option<Target>,
+        open: Option<OpenProject>,
         vibed: PathBuf,
         window: &mut Window,
         cx: &mut Context<Self>,
@@ -262,6 +278,22 @@ impl VibeApp {
                     SetupEvent::Open => this.open_settings(Section::Setup, window, cx),
                 },
             );
+        let jarvis = cx.new(|cx| JarvisCenter::new(&rt, window, cx));
+        let jarvis_seen = cx.observe(&jarvis, |_, _, cx| cx.notify());
+        let jarvis_sub = cx.subscribe_in(
+            &jarvis,
+            window,
+            |this, _, ev: &JarvisEvent, window, cx| match ev {
+                JarvisEvent::Show => {
+                    window.activate_window();
+                    this.set_jarvis_panel(true, window, cx);
+                }
+                JarvisEvent::Open(req) => {
+                    this.open_from_jarvis(req.clone(), OpenSource::OpenGui, window, cx)
+                }
+                JarvisEvent::Follow(f) => this.follow_jarvis((**f).clone(), window, cx),
+            },
+        );
         let notify_seen = cx.observe(&notify, |_, _, cx| cx.notify());
         let notify_sub = cx.subscribe_in(
             &notify,
@@ -273,6 +305,7 @@ impl VibeApp {
         let mut app = Self {
             rt,
             target: None,
+            pending_open: None,
             vibed,
             screen: Screen::Picker,
             link: Link::Idle,
@@ -310,6 +343,8 @@ impl VibeApp {
                 setup_sub,
                 notify_seen,
                 notify_sub,
+                jarvis_seen,
+                jarvis_sub,
                 mover_seen,
                 mover_sub,
                 repairer_seen,
@@ -330,6 +365,8 @@ impl VibeApp {
             feedback_open: false,
             notify,
             notify_panel: false,
+            jarvis,
+            jarvis_panel: false,
             dev_drive: None,
             mover,
             repairer,
@@ -339,6 +376,13 @@ impl VibeApp {
         let resume = app_settings::get(cx).resume_after_update.clone();
         if resume.is_some() {
             app_settings::change(cx, |s| s.resume_after_update = None);
+        }
+        if let Some(req) = open {
+            app.pending_open = Some((req, OpenSource::CommandLine));
+            if target.is_none() {
+                app.choose(HostChoice::Local, cx);
+                return app;
+            }
         }
         let target = match (target, resume) {
             (None, Some(choice)) => {
@@ -1029,6 +1073,20 @@ impl VibeApp {
                 cx,
             )
         });
+        let jarvis_button = {
+            let app = cx.entity().downgrade();
+            crate::jarvis_panel::render_button(
+                &self.jarvis,
+                self.jarvis_panel,
+                move |window, cx| {
+                    let _ = app.update(cx, |this, cx| {
+                        let open = !this.jarvis_panel;
+                        this.set_jarvis_panel(open, window, cx);
+                    });
+                },
+                cx,
+            )
+        };
         let settings_hint = cmds::hint(Command::OpenSettings, cx);
         let update_pill = {
             let u = self.updates.read(cx);
@@ -1186,6 +1244,7 @@ impl VibeApp {
                                         this.set_usage_panel(false, cx);
                                         this.set_system_panel(false, cx);
                                         this.notify_panel = false;
+                                        this.jarvis_panel = false;
                                     }
                                     cx.notify();
                                 }))
@@ -1215,6 +1274,7 @@ impl VibeApp {
                     .child(
                         h_flex()
                             .gap_0p5()
+                            .children(jarvis_button)
                             .children(bell)
                             .when(had_connection, |el| {
                                 el.child(
@@ -1851,6 +1911,7 @@ impl VibeApp {
         self.feedback_open = true;
         self.update_panel = false;
         self.notify_panel = false;
+        self.jarvis_panel = false;
         self.set_usage_panel(false, cx);
         self.set_system_panel(false, cx);
         view.update(cx, |v, cx| v.shown(window, cx));
@@ -1900,6 +1961,7 @@ impl VibeApp {
             self.update_panel = false;
             self.system_panel = false;
             self.notify_panel = false;
+            self.jarvis_panel = false;
         }
         self.usage.update(cx, |u, cx| u.set_panel_open(open, cx));
         cx.notify();
@@ -1911,6 +1973,7 @@ impl VibeApp {
         if open {
             self.update_panel = false;
             self.notify_panel = false;
+            self.jarvis_panel = false;
             self.set_usage_panel(false, cx);
         }
         cx.notify();
@@ -1923,8 +1986,26 @@ impl VibeApp {
         if open {
             self.update_panel = false;
             self.system_panel = false;
+            self.jarvis_panel = false;
             self.set_usage_panel(false, cx);
             self.notify.update(cx, |n, cx| n.refresh(cx));
+        }
+        cx.notify();
+    }
+
+    /// Open or close the Jarvis drop-down (only one top-bar panel at
+    /// once). Opening focuses its ask box.
+    fn set_jarvis_panel(&mut self, open: bool, window: &mut Window, cx: &mut Context<Self>) {
+        let open = open && self.jarvis.read(cx).connected();
+        self.jarvis_panel = open;
+        if open {
+            self.update_panel = false;
+            self.system_panel = false;
+            self.notify_panel = false;
+            self.set_usage_panel(false, cx);
+            self.jarvis.read(cx).opened();
+            let input = self.jarvis.read(cx).input();
+            input.update(cx, |s, cx| s.focus(window, cx));
         }
         cx.notify();
     }
@@ -2013,6 +2094,261 @@ impl VibeApp {
             });
         })
         .detach();
+    }
+
+    /// Jarvis asks to open `req` ("work on AOS-Godot", or a follow): on
+    /// this host now, or after switching to `req.host` (the connection
+    /// drops, the new one opens it once up). Only `open_gui` brings the
+    /// window forward ([`OpenSource::raises_window`]).
+    fn open_from_jarvis(
+        &mut self,
+        req: OpenProject,
+        source: OpenSource,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if source.raises_window() {
+            window.activate_window();
+        }
+        let here = self.target_choice().map(|c| c.presence_key());
+        if req.host.is_empty() || here.as_deref() == Some(req.host.as_str()) {
+            if matches!(self.link, Link::Up) {
+                self.open_requested(req, source, window, cx);
+            } else {
+                // Connecting or reconnecting: once it's up.
+                self.pending_open = Some((req, source));
+            }
+            return;
+        }
+        log::info!(
+            "jarvis: switching to host {} for {:?}",
+            req.host,
+            req.project
+        );
+        let choice = HostChoice::from_presence_key(&req.host);
+        if self.busy() {
+            self.cancel_connect(window, cx);
+        } else {
+            self.show_picker(window, cx);
+        }
+        self.pending_open = Some((req, source));
+        self.choose(choice, cx);
+    }
+
+    /// Jarvis started something (`f`): show it, post a notice with Show,
+    /// or leave it, per "Follow Jarvis", the user's last input here and
+    /// what switching would lose ([`Self::follow_guards`]); the window
+    /// never comes forward for it. Jarvis hears what was done.
+    fn follow_jarvis(
+        &mut self,
+        f: vibe_client::jarvis::Follow,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let mode = app_settings::get(cx).jarvis.follow;
+        let shown = self.shows(&f.open, cx);
+        let guards = self.follow_guards(&f.open, cx);
+        let guard = guards.reason();
+        let (decision, why) = follow_rules::decide(
+            mode,
+            crate::presence::since_app_input(),
+            shown,
+            guard.as_deref(),
+        );
+        log::info!(
+            "jarvis: follow {} ({:?}): {decision:?}{}",
+            f.what,
+            f.open,
+            if why.is_empty() {
+                String::new()
+            } else {
+                format!(" ({why})")
+            }
+        );
+        match decision {
+            follow_rules::Decision::Switch => {
+                self.open_from_jarvis(f.open.clone(), OpenSource::Follow, window, cx)
+            }
+            follow_rules::Decision::Notice => self.follow_notice(&f, guards.other_host, window, cx),
+            follow_rules::Decision::Skip => {}
+        }
+        let here = self.target_choice().map(|c| c.presence_key());
+        let gui = follow_rules::gui_name(std::process::id(), here.as_deref());
+        self.jarvis
+            .update(cx, |j, _| j.followed(f.id, decision.outcome(), gui, why));
+    }
+
+    /// What a follow to `open` would disturb now (see
+    /// [`follow_rules::Guards`]).
+    fn follow_guards(&self, open: &OpenProject, cx: &App) -> follow_rules::Guards {
+        let here = self.target_choice().map(|c| c.presence_key());
+        let connected = matches!(self.link, Link::Up)
+            && matches!(self.screen, Screen::ProjectList | Screen::Workspace(_));
+        let ws = self.workspace();
+        let other_project = ws
+            .as_ref()
+            .is_some_and(|w| w.read(cx).project().id != open.project);
+        follow_rules::Guards {
+            overlay: if self.settings.is_some() {
+                Some("Settings")
+            } else if self.feedback_open {
+                Some("Send feedback")
+            } else {
+                None
+            },
+            palette: self.palette.is_some(),
+            not_connected: !connected,
+            other_host: !open.host.is_empty() && here.as_deref() != Some(open.host.as_str()),
+            other_project,
+            workspace_busy: ws.as_ref().and_then(|w| w.read(cx).busy_reason(cx)),
+            unsent: ws.as_ref().is_some_and(|w| w.read(cx).has_unsent(cx)),
+        }
+    }
+
+    /// "Jarvis started X — Show": an in-app notice (never a system one:
+    /// clicking that would bring the window forward). `other_host`: Show
+    /// switches Vibe IDE to that host (it says so).
+    fn follow_notice(
+        &mut self,
+        f: &vibe_client::jarvis::Follow,
+        other_host: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        use gpui_component::button::Button;
+        let key = SharedString::from(format!(
+            "{}/{}/{}",
+            f.open.host,
+            f.open.project,
+            f.open
+                .plan_thread
+                .as_deref()
+                .or(f.open.session.as_deref())
+                .unwrap_or_default()
+        ));
+        let app = cx.entity().downgrade();
+        let open = f.open.clone();
+        let toast = Notification::new()
+            .with_type(gpui_component::notification::NotificationType::Info)
+            .id1::<JarvisFollowToast>(key)
+            .message(if other_host {
+                format!(
+                    "{} (Show switches Vibe IDE to that host)",
+                    follow_rules::notice_text(&f.what)
+                )
+            } else {
+                follow_rules::notice_text(&f.what)
+            })
+            .action(move |_, _, cx| {
+                let app = app.clone();
+                let open = open.clone();
+                let note = cx.entity().downgrade();
+                Button::new("jarvis-follow-show")
+                    .label("Show")
+                    .on_click(move |_, window, cx| {
+                        let _ = app.update(cx, |this, cx| {
+                            this.open_from_jarvis(open.clone(), OpenSource::Follow, window, cx)
+                        });
+                        let _ = note.update(cx, |n, cx| n.dismiss(window, cx));
+                    })
+            })
+            // `action` keeps it up; it goes by itself like the others.
+            .autohide(true);
+        window.push_notification(toast, cx);
+    }
+
+    /// `open` is on screen now (this host, project and view).
+    fn shows(&self, open: &OpenProject, cx: &App) -> bool {
+        let here = self.target_choice().map(|c| c.presence_key());
+        let overlay = self.settings.is_some() || self.feedback_open;
+        let Some(ws) = self
+            .workspace()
+            .filter(|_| !overlay && matches!(self.link, Link::Up))
+        else {
+            return false;
+        };
+        let ws = ws.read(cx);
+        let mut now = ws.showing(cx);
+        now.host = here.as_deref();
+        follow_rules::already_shown(open, &now)
+    }
+
+    /// Open project `req.project` on this host (by name or id), then its
+    /// session `req.session` or a new session (`--project`, Jarvis).
+    fn open_requested(
+        &mut self,
+        req: OpenProject,
+        source: OpenSource,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(backend) = self.backend.clone() else {
+            self.pending_open = Some((req, source));
+            return;
+        };
+        log::info!("opening project {:?} ({req:?})", req.project);
+        let list = backend.request(ClientMsg::ListProjects);
+        let generation = self.generation;
+        cx.spawn_in(window, async move |this, cx| {
+            let projects = match list.await {
+                Ok(ServerMsg::Projects(ps)) => Ok(ps),
+                Ok(other) => Err(format!("unexpected reply: {other:?}")),
+                Err(e) => Err(vibe_client::error_text(&e)),
+            };
+            let _ = this.update_in(cx, |this, window, cx| {
+                if this.generation != generation {
+                    return;
+                }
+                let picked = projects
+                    .and_then(|ps| crate::logic::jarvis::pick_project(&ps, &req.project).cloned());
+                match picked {
+                    Ok(p) => this.open_picked(p, req, source, window, cx),
+                    Err(e) => window.push_notification(
+                        Notification::error(e).title("Could not open project"),
+                        cx,
+                    ),
+                }
+            });
+        })
+        .detach();
+    }
+
+    /// [`open_requested`](Self::open_requested) found project `p`.
+    fn open_picked(
+        &mut self,
+        p: ProjectInfo,
+        req: OpenProject,
+        source: OpenSource,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let open = self
+            .workspace()
+            .is_some_and(|ws| ws.read(cx).project().id == p.id);
+        if !open {
+            self.settings = None;
+            self.close_feedback(window, cx);
+            self.open_workspace(p, window, cx);
+        }
+        if let Screen::Workspace(ws) = &self.screen {
+            ws.update(cx, |ws, cx| {
+                if let Some(id) = req.plan_thread {
+                    ws.show_plan_thread(id, cx);
+                } else if let Some(id) = req.session {
+                    if req.session_plan {
+                        ws.reveal_session_plan(id, cx);
+                    } else {
+                        ws.reveal_session(id, cx);
+                    }
+                } else if req.new_session {
+                    ws.start_session(req.prompt, cx);
+                }
+            });
+        }
+        if source.raises_window() {
+            window.activate_window();
+        }
+        cx.notify();
     }
 
     /// The daemon runs on this machine (a local target: one merged
@@ -2424,6 +2760,13 @@ fn command_icon(c: Command) -> Lucide {
 
 impl Render for VibeApp {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        // A project to open, once connected (needs the window: here).
+        if matches!(self.link, Link::Up)
+            && self.backend.is_some()
+            && let Some((req, source)) = self.pending_open.take()
+        {
+            self.open_requested(req, source, window, cx);
+        }
         if window.focused(cx).is_none() {
             // Keep key bindings alive: they dispatch from the focused element.
             let focus = self.focus.clone();
@@ -2527,6 +2870,20 @@ impl Render for VibeApp {
                 cx,
             )
         });
+        // Jarvis went away: its panel goes too.
+        if self.jarvis_panel && !self.jarvis.read(cx).connected() {
+            self.jarvis_panel = false;
+        }
+        let jarvis_panel = self.jarvis_panel.then(|| {
+            let app = cx.entity().downgrade();
+            crate::jarvis_panel::render_panel(
+                &self.jarvis,
+                move |window, cx| {
+                    let _ = app.update(cx, |this, cx| this.set_jarvis_panel(false, window, cx));
+                },
+                cx,
+            )
+        });
         // An HTML viewer's native webview would draw over these: hide it
         // while one is open (set before the children render). Settings has
         // its own key: a page inside it hides under the others only.
@@ -2545,7 +2902,8 @@ impl Render for VibeApp {
             || update_panel.is_some()
             || usage_panel.is_some()
             || system_panel.is_some()
-            || notify_panel.is_some();
+            || notify_panel.is_some()
+            || jarvis_panel.is_some();
         crate::html_view::set_window_covered("app-overlays", overlay_open, window, cx);
         let theme = cx.theme();
         let root = v_flex()
@@ -2637,6 +2995,21 @@ impl Render for VibeApp {
                         .on_mouse_down(
                             gpui::MouseButton::Left,
                             cx.listener(|this, _, _, cx| this.set_notify_panel(false, cx)),
+                        )
+                        .child(div().absolute().top(px(48.)).right(px(16.)).child(panel)),
+                )
+            })
+            .when_some(jarvis_panel, |el, panel| {
+                el.child(
+                    div()
+                        .id("jarvis-backdrop")
+                        .absolute()
+                        .inset_0()
+                        .on_mouse_down(
+                            gpui::MouseButton::Left,
+                            cx.listener(|this, _, window, cx| {
+                                this.set_jarvis_panel(false, window, cx)
+                            }),
                         )
                         .child(div().absolute().top(px(48.)).right(px(16.)).child(panel)),
                 )
@@ -2764,7 +3137,7 @@ fn register_global_commands(
 }
 
 /// Start the gpui app and open the main window. Blocks until the app quits.
-pub fn run(rt: Handle, target: Option<Target>, vibed: PathBuf) {
+pub fn run(rt: Handle, target: Option<Target>, open: Option<OpenProject>, vibed: PathBuf) {
     crate::html_view::application()
         // Every Lucide icon: the chat uses some beyond the default set.
         .with_assets(gpui_kit_assets::AllAssets)
@@ -2792,7 +3165,7 @@ pub fn run(rt: Handle, target: Option<Target>, vibed: PathBuf) {
                     ..Default::default()
                 },
                 move |window, cx| {
-                    let app = cx.new(|cx| VibeApp::new(rt, target, vibed, window, cx));
+                    let app = cx.new(|cx| VibeApp::new(rt, target, open, vibed, window, cx));
                     register_global_commands(app.downgrade(), window.window_handle(), cx);
                     cx.new(|cx| Root::new(app, window, cx))
                 },

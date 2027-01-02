@@ -1,12 +1,17 @@
 //! Command line, connection targets and how to reach `vibed`.
 
-use std::ffi::OsString;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 
 use clap::Parser;
+pub use vibe_client::jarvis::OpenProject;
 
-/// `vibe-gui [--state-dir DIR] [--remote HOST] [--vibed PATH]`. Without
-/// `--remote` or `--state-dir` the GUI opens on the host picker.
+// The targets and command lines live in `vibe-client` (shared with Jarvis).
+pub use vibe_client::target::*;
+
+/// `vibe-gui [--state-dir DIR | --remote HOST | --wsl DISTRO] [--vibed PATH]
+/// [--project NAME [--session ID | --new-session [--prompt TEXT]]]`.
+/// Without `--remote`, `--wsl` or `--state-dir` the GUI opens on the host
+/// picker (with `--project`: on this computer).
 #[derive(Debug, Clone, Parser)]
 #[command(name = "vibe-gui", version, about = "Vibe IDE")]
 pub struct Cli {
@@ -23,6 +28,32 @@ pub struct Cli {
     #[arg(long, value_name = "HOST")]
     pub remote: Option<String>,
 
+    /// Windows: connect to the daemon inside WSL distro DISTRO.
+    #[arg(long, value_name = "DISTRO", conflicts_with_all = ["remote", "state_dir"])]
+    pub wsl: Option<String>,
+
+    /// Open straight into project NAME (its name or id) once connected.
+    /// Without --remote, --wsl or --state-dir: on this computer.
+    #[arg(long, value_name = "NAME")]
+    pub project: Option<String>,
+
+    /// With --project: show session ID (its id or first 8 characters).
+    #[arg(
+        long,
+        value_name = "ID",
+        requires = "project",
+        conflicts_with = "new_session"
+    )]
+    pub session: Option<String>,
+
+    /// With --project: start a new session in it.
+    #[arg(long, requires = "project")]
+    pub new_session: bool,
+
+    /// With --new-session: the new session's first prompt.
+    #[arg(long, value_name = "TEXT", requires = "new_session")]
+    pub prompt: Option<String>,
+
     /// The local `vibed` binary used to start the daemon. Default: next to
     /// this executable, else `vibed` on PATH.
     #[arg(long, value_name = "PATH")]
@@ -36,6 +67,14 @@ pub struct Cli {
     #[arg(long, value_name = "NAME")]
     pub remote_dir: Option<String>,
 
+    /// Also start the `vibe-jarvis` next to this executable, with the same
+    /// --remote-dir, for as long as the GUI runs (stopping the GUI stops
+    /// it). For development builds started by Run: with `.vibe-dev` it is
+    /// a dev Jarvis (its own pipe, settings and log), so it never meets
+    /// an installed one.
+    #[arg(long)]
+    pub with_jarvis: bool,
+
     /// Windows: write logs to the terminal that started vibe-gui instead of
     /// %LOCALAPPDATA%\Vibe IDE\logs\vibe-gui.log (same as
     /// VIBE_GUI_CONSOLE=1). Read in main before parsing; no effect elsewhere.
@@ -48,207 +87,65 @@ pub struct Cli {
     pub html_demo: bool,
 }
 
-/// Which daemon the GUI talks to.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum Target {
-    /// The daemon for `state_dir` on this machine.
-    Local { state_dir: PathBuf },
-    /// The daemon on an ssh host (anything `ssh` accepts, e.g. `user@box`
-    /// or a `~/.ssh/config` alias).
-    Remote { host: String },
-    /// The daemon inside a WSL distro on this (Windows) computer, installed
-    /// at `~/.vibe/bin/vibed` there like on an ssh host.
-    Wsl { distro: String },
-}
-
-impl Target {
-    /// Short description for the UI ("local", "devbox").
-    pub fn label(&self) -> String {
-        match self {
-            Target::Local { .. } => "local".into(),
-            Target::Remote { host } => host.clone(),
-            Target::Wsl { distro } => format!("WSL: {distro}"),
-        }
-    }
-}
-
 impl Cli {
     /// The connection target given on the command line: `--remote HOST`,
-    /// or a local daemon with `--state-dir DIR`. `None` without either:
-    /// the GUI shows the host picker.
+    /// `--wsl DISTRO`, or a local daemon with `--state-dir DIR`. `None`
+    /// without any: the GUI shows the host picker.
     pub fn target(&self) -> anyhow::Result<Option<Target>> {
         if let Some(host) = &self.remote {
-            let host = crate::logic::hosts::validate_host(host)
-                .map_err(|e| anyhow::anyhow!("--remote: {e}"))?;
+            let host = validate_host(host).map_err(|e| anyhow::anyhow!("--remote: {e}"))?;
             return Ok(Some(Target::Remote { host }));
+        }
+        if let Some(distro) = &self.wsl {
+            let distro = distro.trim();
+            if distro.is_empty() || distro.starts_with('-') {
+                anyhow::bail!("--wsl: invalid distro {distro:?}");
+            }
+            return Ok(Some(Target::Wsl {
+                distro: distro.to_string(),
+            }));
         }
         Ok(self
             .state_dir
             .clone()
             .map(|state_dir| Target::Local { state_dir }))
     }
-}
 
-/// The `vibed` binary to run locally, in order: the `--vibed` flag; a
-/// `vibed` (`vibed.exe` on Windows) next to the current executable
-/// (`exists` decides); else plain `vibed`, looked up on PATH when spawned.
-pub fn resolve_vibed(
-    flag: Option<&Path>,
-    current_exe: Option<&Path>,
-    exists: impl Fn(&Path) -> bool,
-) -> PathBuf {
-    if let Some(p) = flag {
-        return p.to_path_buf();
+    /// `--project` (with `--session` / `--new-session` / `--prompt`): what
+    /// to open once connected.
+    pub fn open_request(&self) -> Option<OpenProject> {
+        let project = self
+            .project
+            .as_deref()
+            .map(str::trim)
+            .filter(|p| !p.is_empty())?;
+        Some(OpenProject {
+            host: String::new(),
+            project: project.to_string(),
+            session: self.session.clone(),
+            new_session: self.new_session,
+            prompt: self.prompt.clone().filter(|p| !p.trim().is_empty()),
+            ..Default::default()
+        })
     }
-    if let Some(sibling) = current_exe
-        .and_then(Path::parent)
-        .map(|dir| dir.join(format!("vibed{}", std::env::consts::EXE_SUFFIX)))
-        .filter(|p| exists(p))
-    {
-        return sibling;
-    }
-    PathBuf::from("vibed")
 }
 
-/// The default remote folder (`~/.vibe`).
-pub const DEFAULT_REMOTE_DIR: &str = ".vibe";
-/// Env var: the remote folder (see [`Cli::remote_dir`]).
-pub const REMOTE_DIR_ENV: &str = "VIBE_REMOTE_DIR";
-
-/// Whether `name` is a plain folder name under `~` (no `/`, no `..`).
-pub fn valid_remote_dir(name: &str) -> bool {
-    !name.is_empty()
-        && name != "."
-        && name != ".."
-        && name
-            .chars()
-            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_'))
-}
-
-/// The remote folder holding vibed and its state: `--remote-dir` (set into
-/// [`REMOTE_DIR_ENV`] by main), else `.vibe`.
-pub fn remote_dir() -> String {
-    std::env::var(REMOTE_DIR_ENV)
-        .ok()
-        .filter(|d| valid_remote_dir(d))
-        .unwrap_or_else(|| DEFAULT_REMOTE_DIR.to_string())
+/// The command line that opens `req` on `target` (what Jarvis starts the
+/// GUI with): `--remote HOST` / `--wsl DISTRO` / `--state-dir DIR`, then
+/// `--project` and the rest.
+pub fn open_args(target: Option<&Target>, req: &OpenProject) -> Vec<String> {
+    vibe_client::jarvis::gui_args(target, req)
 }
 
 /// Where a host picker choice connects to.
 pub fn target_of(choice: &crate::settings::HostChoice) -> anyhow::Result<Target> {
-    use crate::settings::HostChoice;
-    Ok(match choice {
-        HostChoice::Remote(host) => Target::Remote { host: host.clone() },
-        HostChoice::Wsl(distro) => Target::Wsl {
-            distro: distro.clone(),
-        },
-        HostChoice::Local => Target::Local {
-            state_dir: local_state_dir(vibe_config::Config::default_state_dir()?),
-        },
-    })
-}
-
-/// The state dir of "This computer": `default` (`~/.vibe`) normally; for
-/// a development build ([`is_dev_remote`]) the same folder name as on
-/// servers (`~/.vibe-dev`), so it never stops or replaces the installed
-/// app's local daemon.
-pub fn local_state_dir(default: std::path::PathBuf) -> std::path::PathBuf {
-    local_state_dir_for(default, &remote_dir())
-}
-
-fn local_state_dir_for(default: std::path::PathBuf, remote_dir: &str) -> std::path::PathBuf {
-    match default.parent() {
-        Some(home) if remote_dir != DEFAULT_REMOTE_DIR => home.join(remote_dir),
-        _ => default,
-    }
-}
-
-/// A development build talking to its own daemon (not `~/.vibe`).
-pub fn is_dev_remote() -> bool {
-    remote_dir() != DEFAULT_REMOTE_DIR
-}
-
-/// Path of `vibed` on a remote host, relative to the remote shell's `~`.
-pub fn remote_vibed() -> String {
-    format!("~/{}/bin/vibed", remote_dir())
-}
-
-/// argv for bridging to a local daemon over stdio (starting it if needed).
-pub fn local_attach_argv(vibed: &Path, state_dir: &Path) -> Vec<OsString> {
-    vec![
-        vibed.into(),
-        "attach".into(),
-        "--state-dir".into(),
-        state_dir.into(),
-    ]
-}
-
-/// argv for `vibed --version` (the local daemon's bundled build).
-pub fn local_version_argv(vibed: &Path) -> Vec<OsString> {
-    vec![vibed.into(), "--version".into()]
-}
-
-/// argv for stopping the local daemon of `state_dir` gracefully.
-pub fn local_stop_argv(vibed: &Path, state_dir: &Path) -> Vec<OsString> {
-    vec![
-        vibed.into(),
-        "stop".into(),
-        "--state-dir".into(),
-        state_dir.into(),
-    ]
-}
-
-/// The `sh` script that bridges to the daemon in a WSL distro (`exec`, so
-/// killing the bridge leaves no `sh` behind). `~` expands in `sh`.
-pub fn wsl_attach_script() -> String {
-    let mut script = format!("exec {}", remote_vibed());
-    if is_dev_remote() {
-        script.push_str(&format!(" --state-dir ~/{}", remote_dir()));
-    }
-    script.push_str(" attach");
-    script
-}
-
-/// argv for bridging to the daemon in WSL distro `distro`:
-/// `wsl.exe -d DISTRO --exec sh -c 'exec ~/.vibe/bin/vibed attach'`.
-pub fn wsl_attach_argv(distro: &str) -> Vec<OsString> {
-    crate::bootstrap::WslShell::new(distro).argv(&wsl_attach_script())
-}
-
-/// argv for bridging to a remote daemon over ssh, with
-/// [`crate::bootstrap::SSH_OPTIONS`]. `-T`: no tty, the
-/// protocol is binary. `BatchMode`: the GUI has no terminal for password
-/// prompts, so fail fast instead of hanging (use keys / an ssh agent).
-/// `--`: the host can never be parsed as an ssh option.
-/// The ssh program is `$VIBE_SSH` or `ssh` ([`crate::bootstrap::ssh_program`]).
-pub fn remote_attach_argv(host: &str) -> Vec<OsString> {
-    remote_attach_argv_with(&crate::bootstrap::ssh_program(), host)
-}
-
-/// [`remote_attach_argv`] with an explicit ssh program.
-pub fn remote_attach_argv_with(ssh: &std::ffi::OsStr, host: &str) -> Vec<OsString> {
-    let mut argv = vec![ssh.to_os_string()];
-    argv.extend(crate::bootstrap::SSH_OPTIONS.map(OsString::from));
-    argv.extend(["--", host].map(OsString::from));
-    argv.push(remote_vibed().into());
-    if is_dev_remote() {
-        argv.extend(["--state-dir".into(), format!("~/{}", remote_dir()).into()]);
-    }
-    argv.push("attach".into());
-    argv
+    choice.target()
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn remote_dir_names_are_plain() {
-        assert!(valid_remote_dir(".vibe-dev"));
-        for bad in ["", ".", "..", "a/b", "../x", "a b", "~"] {
-            assert!(!valid_remote_dir(bad), "{bad}");
-        }
-    }
+    use std::path::Path;
 
     fn parse(args: &[&str]) -> Result<Cli, clap::Error> {
         Cli::try_parse_from(std::iter::once("vibe-gui").chain(args.iter().copied()))
@@ -304,6 +201,16 @@ mod tests {
     }
 
     #[test]
+    fn with_jarvis_is_a_flag() {
+        assert!(
+            parse(&["--with-jarvis", "--remote-dir", ".vibe-dev"])
+                .unwrap()
+                .with_jarvis
+        );
+        assert!(!parse(&[]).unwrap().with_jarvis);
+    }
+
+    #[test]
     fn remote_and_state_dir_conflict() {
         assert!(parse(&["--remote", "h", "--state-dir", "/x"]).is_err());
     }
@@ -321,102 +228,121 @@ mod tests {
     }
 
     #[test]
-    fn vibed_resolution_order() {
-        let exe = Path::new("/opt/vibe/bin/vibe-gui");
-        // 1. explicit flag, even if the sibling exists
+    fn project_flag_opens_a_project() {
+        assert_eq!(parse(&[]).unwrap().open_request(), None);
+        let cli = parse(&["--remote", "devbox", "--project", "vibe-ide"]).unwrap();
         assert_eq!(
-            resolve_vibed(Some(Path::new("/x/vibed")), Some(exe), |_| true),
-            PathBuf::from("/x/vibed")
+            cli.target().unwrap(),
+            Some(Target::Remote {
+                host: "devbox".into()
+            })
         );
-        // 2. sibling of the current exe when it exists (`vibed.exe` on Windows)
-        let sibling = PathBuf::from(format!(
-            "/opt/vibe/bin/vibed{}",
-            std::env::consts::EXE_SUFFIX
-        ));
-        assert_eq!(resolve_vibed(None, Some(exe), |p| p == sibling), sibling);
-        // 3. PATH lookup otherwise
         assert_eq!(
-            resolve_vibed(None, Some(exe), |_| false),
-            PathBuf::from("vibed")
+            cli.open_request(),
+            Some(OpenProject {
+                project: "vibe-ide".into(),
+                ..Default::default()
+            })
         );
-        assert_eq!(resolve_vibed(None, None, |_| true), PathBuf::from("vibed"));
+        // No host flag: still no target (the app then uses this computer).
+        let cli = parse(&["--project", "AOS-Godot", "--session", "abcd1234"]).unwrap();
+        assert_eq!(cli.target().unwrap(), None);
+        let req = cli.open_request().unwrap();
+        assert_eq!(req.session.as_deref(), Some("abcd1234"));
+        assert!(!req.new_session);
+        // Blank: no request.
+        assert_eq!(parse(&["--project", " "]).unwrap().open_request(), None);
     }
 
     #[test]
-    fn attach_argvs() {
+    fn new_session_with_a_prompt() {
+        let req = parse(&[
+            "--project",
+            "vibe-ide",
+            "--new-session",
+            "--prompt",
+            "fix the tray icon",
+        ])
+        .unwrap()
+        .open_request()
+        .unwrap();
+        assert!(req.new_session);
+        assert_eq!(req.prompt.as_deref(), Some("fix the tray icon"));
+        // A prompt starting with a dash, as --prompt=...
+        let req = parse(&["--project=x", "--new-session", "--prompt=-v is broken"])
+            .unwrap()
+            .open_request()
+            .unwrap();
+        assert_eq!(req.prompt.as_deref(), Some("-v is broken"));
+    }
+
+    #[test]
+    fn project_flags_need_each_other() {
+        // --session / --new-session without --project, --prompt without
+        // --new-session, and both --session and --new-session: refused.
+        for bad in [
+            &["--session", "abc"][..],
+            &["--new-session"],
+            &["--project", "x", "--prompt", "hi"],
+            &["--project", "x", "--session", "abc", "--new-session"],
+        ] {
+            assert!(parse(bad).is_err(), "{bad:?} accepted");
+        }
+    }
+
+    #[test]
+    fn wsl_flag_gives_a_wsl_target() {
         assert_eq!(
-            local_attach_argv(Path::new("/b/vibed"), Path::new("/s")),
-            ["/b/vibed", "attach", "--state-dir", "/s"].map(OsString::from)
-        );
-        assert_eq!(
-            remote_attach_argv_with("ssh".as_ref(), "box"),
-            [
-                "ssh",
-                "-T",
-                "-o",
-                "BatchMode=yes",
-                "-o",
-                "ConnectTimeout=15",
-                "-o",
-                "ServerAliveInterval=15",
-                "-o",
-                "ServerAliveCountMax=3",
-                "--",
-                "box",
-                "~/.vibe/bin/vibed",
-                "attach"
-            ]
-            .map(OsString::from)
-        );
-        assert_eq!(
-            local_stop_argv(
-                Path::new("C:/Vibe/vibed.exe"),
-                Path::new("C:/Users/me/.vibe")
-            ),
-            [
-                "C:/Vibe/vibed.exe",
-                "stop",
-                "--state-dir",
-                "C:/Users/me/.vibe"
-            ]
-            .map(OsString::from)
-        );
-        assert_eq!(
-            local_version_argv(Path::new("vibed.exe")),
-            ["vibed.exe", "--version"].map(OsString::from)
-        );
-        assert_eq!(
-            wsl_attach_argv("Ubuntu"),
-            [
-                "wsl.exe",
-                "-d",
-                "Ubuntu",
-                "--exec",
-                "sh",
-                "-c",
-                "exec ~/.vibe/bin/vibed attach"
-            ]
-            .map(OsString::from)
-        );
-        assert_eq!(
-            Target::Wsl {
+            parse(&["--wsl", "Ubuntu"]).unwrap().target().unwrap(),
+            Some(Target::Wsl {
                 distro: "Ubuntu".into()
-            }
-            .label(),
-            "WSL: Ubuntu"
+            })
         );
+        assert!(parse(&["--wsl", "Ubuntu", "--remote", "h"]).is_err());
+        assert!(parse(&["--wsl=-x"]).unwrap().target().is_err());
     }
 
     #[test]
-    fn dev_builds_keep_their_own_local_state_dir() {
-        let home = PathBuf::from("/home/u");
-        assert_eq!(
-            local_state_dir_for(home.join(".vibe"), DEFAULT_REMOTE_DIR),
-            home.join(".vibe")
-        );
-        assert_eq!(
-            local_state_dir_for(home.join(".vibe"), ".vibe-dev"),
-            home.join(".vibe-dev")
-        );
+    fn jarvis_command_lines_parse_back() {
+        let req = OpenProject {
+            host: "devbox".into(),
+            project: "-odd name".into(),
+            session: None,
+            new_session: true,
+            prompt: Some("--help me".into()),
+            ..Default::default()
+        };
+        for target in [
+            None,
+            Some(Target::Remote {
+                host: "me@devbox".into(),
+            }),
+            Some(Target::Wsl {
+                distro: "Ubuntu".into(),
+            }),
+            Some(Target::Local {
+                state_dir: "/home/me/.vibe".into(),
+            }),
+        ] {
+            let args = open_args(target.as_ref(), &req);
+            let refs: Vec<&str> = args.iter().map(String::as_str).collect();
+            let cli = parse(&refs).unwrap();
+            assert_eq!(cli.target().unwrap(), target, "{args:?}");
+            let back = cli.open_request().unwrap();
+            assert_eq!(
+                back,
+                OpenProject {
+                    host: String::new(),
+                    ..req.clone()
+                }
+            );
+        }
+        let with_session = OpenProject {
+            project: "p".into(),
+            session: Some("abcd1234".into()),
+            ..Default::default()
+        };
+        let args = open_args(None, &with_session);
+        assert_eq!(args, ["--project=p", "--session=abcd1234"]);
     }
 }

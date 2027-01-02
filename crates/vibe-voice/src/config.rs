@@ -300,6 +300,16 @@ impl VoiceConfig {
         self.live_engine == LiveEngine::Cloud
     }
 
+    /// The `voice` section of a settings file that holds one (the GUI's
+    /// `gui.json`): how the user dictates, for another app on this machine
+    /// (Jarvis's ears use the same cloud engine and key). `None` when the
+    /// file or the section is missing or unreadable.
+    pub fn from_settings_file(path: &Path) -> Option<Self> {
+        let bytes = std::fs::read(path).ok()?;
+        let mut v: serde_json::Value = serde_json::from_slice(&bytes).ok()?;
+        serde_json::from_value(v.get_mut("voice")?.take()).ok()
+    }
+
     /// The cloud session's options: the key (or [`VoiceError::MissingApiKey`])
     /// and the vocabulary as key terms.
     #[cfg(feature = "cloud")]
@@ -794,6 +804,26 @@ mod tests {
             !json.contains("vocabulary") && !json.contains("tidy_model"),
             "{json}"
         );
+    }
+
+    #[test]
+    fn the_voice_section_of_a_settings_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let p = dir.path().join("gui.json");
+        assert_eq!(VoiceConfig::from_settings_file(&p), None);
+        std::fs::write(
+            &p,
+            r#"{"last_host":null,"voice":{"live_engine":"cloud","cloud":{"api_key":"sk-or"}}}"#,
+        )
+        .unwrap();
+        let v = VoiceConfig::from_settings_file(&p).unwrap();
+        assert!(v.cloud_live());
+        assert_eq!(v.cloud.api_key.as_deref(), Some("sk-or"));
+        assert_eq!(v.cloud.base_url, DEFAULT_CLOUD_URL);
+        std::fs::write(&p, r#"{"appearance":{}}"#).unwrap();
+        assert_eq!(VoiceConfig::from_settings_file(&p), None);
+        std::fs::write(&p, "not json").unwrap();
+        assert_eq!(VoiceConfig::from_settings_file(&p), None);
     }
 
     #[test]
