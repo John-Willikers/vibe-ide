@@ -18,7 +18,7 @@ Merging the session closes its issues. Agents are told not to write plan or prog
 
 **Epic session.** The third choice for an epic opens one tab whose Claude coordinates instead of coding. It starts each sub-issue on a background `epic-worker` sub-agent, in its own worktree and branch made from the session's branch, in waves: a sub-issue waits until the sub-issues it's `blocked_by` are merged, so its worker starts from their work. When a worker is done, an `epic-reviewer` sub-agent (read-only) checks its branch against the issue's `## Done when` and either approves it or sends back a list of changes. The coordinator then merges the branch into the session branch, runs the project's checks, and removes the worker's worktree and branch. A sub-issue that fails review twice, or whose merge can't be made to pass, is skipped, along with the sub-issues that depend on it. The coordinator never stops to ask: it ends with a summary of what merged and what was skipped and why. The Plan tab ticks as workers finish, and "All changes" shows only merged work. You review it all once in the merge panel, and that merge closes the epic and all its sub-issues. Workers' worktrees live under `.claude/worktrees/` in the main checkout, which vibed adds to the repo's `.git/info/exclude`. Every Claude session runs with `worktree.baseRef: "head"`, so sub-agent worktrees branch from the session's HEAD, not from the default branch.
 
-## Install
+## Install )boop_
 
 Downloads are on [Releases](https://github.com/John-Willikers/vibe-ide/releases). The builds aren't signed yet.
 
