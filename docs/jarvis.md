@@ -107,6 +107,26 @@ toasts.
   at once (or an epic's per-child sessions) is a batch: read back with the
   host and the issues, and started only on "do it" (the host is pinned at
   the read-back).
+- The GUI follows Jarvis (`src/follow.rs`, the GUI's
+  `logic/jarvis_follow.rs`): what `start_session`, `start_plan` (the
+  moment the thread exists, before the planner answers), `plan_say`,
+  `publish_drafts` and `start_issue_work` (the first session; an epic's
+  coordinator on its Plan tab) start is sent to the GUIs watching the
+  pipe as `Event::Follow` (an `OpenProject` with `plan_thread` /
+  `session_plan`; older GUIs skip the event). Each GUI decides with the
+  Jarvis panel header's setting (Follow, the default / notice only /
+  off; `jarvis.follow` in `gui.json`) and the user's last input in its
+  window: typed or clicked in the last 10 s, an in-app notice "Jarvis
+  started X" with Show instead of switching; already on screen, nothing.
+  A follow switches host (reconnecting), project and view like
+  `open_gui` does, but never activates, raises or un-minimizes the
+  window (only `open_gui`, the command line and "Open panel" do), and
+  its notice is never a system one. The GUIs answer `Request::Followed`
+  (switched / noticed / skipped, and why) within 1.5 s; the tool's result
+  then ends with "(On screen: ...)" only when one switched, so Jarvis
+  says "It's up on your screen." only then. No GUI watching: nothing is
+  sent, and none is started. Every follow has a Debug log line ("follow
+  start_session: switched", each GUI's answer in the detail).
 - Escalation (#212): Sonnet scores each request by the rubric in
   `src/escalate.rs` (`escalate::RUBRIC`; `escalate::score` is the same
   rubric as code) and hands hard ones to `escalate`. Opus
@@ -534,7 +554,15 @@ toasts.
   an inbox idea planned, stop_planning, a slow planner;
   `tests/dispatch.rs`: two daemons with the project, seeded issue caches:
   the list, one issue on the host with fewer sessions, an epic, a batch
-  held until "do it".
+  held until "do it"; `tests/follow.rs`: a fake GUI on the pipe gets
+  `Event::Follow` for `start_session`, `start_plan`, `plan_say` and
+  `start_issue_work` (an epic on its Plan tab), none on a failure, no
+  GUI started when none watches, and "On screen" only after a
+  "switched" answer. The GUI's follow decision (setting × recent input,
+  already shown, a follow never raising the window) is in
+  `apps/vibe-gui/src/logic/jarvis_follow.rs`'s tests;
+  `scripts/jarvis-shot.sh` shoots a follow, the busy notice and its Show
+  under Xvfb.
 - Snappy replies: `tests/snappy.rs` (fake claude, a fake voice that
   plays in real time, each test prints its times): the ack from audio
   made ahead within 150 ms, none on "do it" / yes / no / "that's all"
@@ -839,3 +867,28 @@ Jarvis" on the last page, or start "Vibe Jarvis" from the Start menu).
 49. "Start the Jarvis epic": one Epic session (the coordinator) starts.
 50. "Work on the open issues on vibe-ide": he reads back the issues and
     the host and waits; "do it" starts them.
+
+### The GUI follows Jarvis
+
+51. With Vibe IDE open on the Projects screen and not touched for 10 s,
+    "hey Jarvis, start a session on vibe-ide to fix the tray icon": the
+    GUI switches to vibe-ide and that session's tab, and he says "It's up
+    on your screen." The Debug log has "follow start_session: switched".
+52. Same while a fullscreen game has the focus (and again with Vibe IDE
+    minimized): the game keeps the focus and Vibe IDE stays where it is
+    (not raised, not restored, no taskbar flash); alt-tab shows it on the
+    new session.
+53. Type in Vibe IDE, then at once "let's plan out a dark mode on
+    vibe-ide": no switch; a notice "Jarvis started the Plan thread …"
+    with Show (Show opens the Plan tab on it), and he doesn't say it's on
+    screen. Debug log: "noticed (the user typed or clicked N s ago)".
+54. "Start the Jarvis epic": the GUI shows the coordinator session on its
+    Plan tab (the sub-issues' stages).
+55. The Jarvis panel header's Follow menu: "Notice only" gives the notice
+    every time; "Off" leaves the GUI alone ("skipped: Follow Jarvis is
+    off"); the choice survives a restart.
+56. With the GUI on the PC's host and the session started on the server:
+    it reconnects to the server and shows the session, still without
+    coming forward.
+57. With no Vibe IDE running, "start a session on vibe-ide": it starts,
+    no GUI opens, and the Debug log says "skipped, no Vibe IDE watching".
