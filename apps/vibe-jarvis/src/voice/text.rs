@@ -719,7 +719,7 @@ fn cut_first(s: &str) -> Vec<String> {
 }
 
 /// Words a full stop after doesn't end a sentence.
-const ABBREVIATIONS: &[&str] = &[
+pub(crate) const ABBREVIATIONS: &[&str] = &[
     "mr", "mrs", "ms", "dr", "st", "jr", "sr", "no", "vol", "fig",
 ];
 

@@ -551,7 +551,18 @@ impl Jarvis {
         let style = crate::style::Style::detect(text);
         self.hub
             .debug(DebugKind::Brain, &format!("style: {}", style.label()), "");
-        let answer = self.brain.ask_user(text, style).await;
+        // The spoken part said as it's written (a voice; toasts get the
+        // whole answer at the end).
+        let streamed = self.hub.streams().then(|| {
+            crate::reply::Streamed::new(
+                Arc::clone(&self.hub),
+                self.ears.as_ref().map(|e| Arc::clone(&e.control)),
+            )
+        });
+        let answer = match &streamed {
+            Some(s) => self.brain.ask_user_streaming(text, style, s.sink()).await,
+            None => self.brain.ask_user(text, style).await,
+        };
         // What an escalation made during the turn has to say, whatever
         // the brain's own words (spoken too: "Let me chew on that").
         let lines = self.jobs.take_turn_lines();
@@ -579,8 +590,23 @@ impl Jarvis {
                     return Turn::said(&text);
                 }
                 let full = crate::jobs::with_lines(&reply.text, &lines);
-                let spoken = crate::jobs::with_lines(&reply.spoken, &lines);
-                self.hub.jarvis_answered(&full, &spoken);
+                match streamed.filter(|s| s.any() || s.quiet()) {
+                    // Said as it came: what's left is what an escalation
+                    // has to say (unless the conversation closed meanwhile).
+                    Some(s) => {
+                        let said = s.said();
+                        let spoken = crate::jobs::with_lines(&said, &lines);
+                        let rest = spoken[..spoken.len() - said.len()].trim();
+                        if !rest.is_empty() && !s.quiet() {
+                            self.hub.say_part(rest);
+                        }
+                        self.hub.jarvis_answered_quietly(&full, &spoken);
+                    }
+                    None => {
+                        let spoken = crate::jobs::with_lines(&reply.spoken, &lines);
+                        self.hub.jarvis_answered(&full, &spoken);
+                    }
+                }
                 Turn {
                     text: full,
                     is_error: false,

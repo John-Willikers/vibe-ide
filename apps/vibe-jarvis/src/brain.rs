@@ -42,8 +42,10 @@ sessions) in projects on the user's hosts: their own PC and their servers. You k
 every host and answer the user's questions about what is going on there.
 
 Every reply has two parts:
-1. What you say out loud, between <spoken> and </spoken>, first. A voice reads it to the user, \
-so write it for the ear, the way you'd say it across a desk: the answer first, then short \
+1. What you say out loud, between <spoken> and </spoken>. It opens the reply: start every reply \
+with <spoken>, before anything else. A voice reads it to the user while you are still writing, \
+sentence by sentence, so the first sentence is heard at once: make it the answer (or what \
+you're doing), never a warm-up. Write it for the ear, the way you'd say it across a desk: the answer first, then short \
 sentences with one idea each, contractions (it's, you've, there's, I'll), everyday words. No \
 lists, no markdown, no code, no parentheses, no abbreviations (say \"for example\", not \
 \"e.g.\"), no symbols or emoji. Leave out the plumbing: no file names, paths, commands, branch \
@@ -177,9 +179,13 @@ impl BrainConfig {
         mcp_config(self.mcp.as_ref(), &[])
     }
 
-    /// `claude`'s arguments (files under [`work_dir`](Self::work_dir)).
+    /// `claude`'s arguments (files under [`work_dir`](Self::work_dir)):
+    /// the lean ones, with the reply's text as it's written (partial
+    /// messages: the spoken part is said while the rest comes).
     pub fn args(&self) -> Vec<String> {
-        lean_args(&self.model, &self.work_dir, &self.tools, &self.extra_args)
+        let mut extra = vec!["--include-partial-messages".to_string()];
+        extra.extend(self.extra_args.iter().cloned());
+        lean_args(&self.model, &self.work_dir, &self.tools, &extra)
     }
 
     /// Write the system prompt and MCP config files.
@@ -267,7 +273,16 @@ pub struct Reply {
     pub tools: Vec<(String, String)>,
     /// It ended the conversation ([`crate::ears::conversation::END`]).
     pub end: bool,
+    /// The spoken part's sentences handed to a [`SpokenSink`] as they
+    /// were written (empty: none was given, or nothing came in time).
+    pub streamed: Vec<String>,
 }
+
+/// Where the spoken part of a reply goes while it is being written: a
+/// sentence or a few at a time, with the number of the top-level message
+/// they're in (a reply can be a message before a tool call and one
+/// after; the first is 1).
+pub type SpokenSink = Arc<dyn Fn(&str, u32) + Send + Sync>;
 
 /// The context snapshot put in front of each question.
 pub type ContextFn = Arc<dyn Fn() -> String + Send + Sync>;
@@ -447,7 +462,18 @@ impl Brain {
     /// Answer the user's `question` in `style`: a turn in which the write
     /// tools may run ([`in_user_turn`](Self::in_user_turn)).
     pub async fn ask_user(self: &Arc<Self>, question: &str, style: Style) -> Result<Reply, String> {
-        self.ask_as(question, style, true).await
+        self.ask_as(question, style, true, None).await
+    }
+
+    /// [`ask_user`](Self::ask_user), the spoken part going to `sink` as
+    /// it is written.
+    pub async fn ask_user_streaming(
+        self: &Arc<Self>,
+        question: &str,
+        style: Style,
+        sink: SpokenSink,
+    ) -> Result<Reply, String> {
+        self.ask_as(question, style, true, Some(sink)).await
     }
 
     /// Answer `question` (not the user's words: a job's result), in the
@@ -463,7 +489,7 @@ impl Brain {
         question: &str,
         style: Style,
     ) -> Result<Reply, String> {
-        self.ask_as(question, style, false).await
+        self.ask_as(question, style, false, None).await
     }
 
     async fn ask_as(
@@ -471,6 +497,7 @@ impl Brain {
         question: &str,
         style: Style,
         user: bool,
+        sink: Option<SpokenSink>,
     ) -> Result<Reply, String> {
         if let Some(text) = self
             .missing
@@ -499,7 +526,7 @@ impl Brain {
                 style.marker(),
                 question.trim()
             );
-            let result = self.turn(proc, &prompt).await;
+            let result = self.turn(proc, &prompt, sink.as_ref()).await;
             match result {
                 Ok(reply) => {
                     self.lock_failures().recent.clear();
@@ -725,7 +752,12 @@ impl Brain {
     }
 
     /// One question on `proc`.
-    async fn turn(&self, proc: &mut Proc, prompt: &str) -> Result<Reply, TurnError> {
+    async fn turn(
+        &self,
+        proc: &mut Proc,
+        prompt: &str,
+        sink: Option<&SpokenSink>,
+    ) -> Result<Reply, TurnError> {
         let line =
             vibe_agent::chat::user_message_line(&[ContentBlock::Text(prompt.into())], |_| {
                 Err("no files".into())
@@ -742,6 +774,16 @@ impl Brain {
         let deadline = tokio::time::Instant::now() + self.cfg.turn_timeout;
         let mut parser = vibe_agent::chat::StreamParser::new();
         let mut turn = TurnText::default();
+        // The spoken part, a sentence at a time as it's written.
+        let mut spoken = crate::style::SpokenStream::new();
+        let mut message = 0u32;
+        let mut streamed = Vec::new();
+        let mut emit = |text: Option<String>, message: u32| {
+            if let (Some(t), Some(sink)) = (text, sink) {
+                sink(&t, message);
+                streamed.push(t);
+            }
+        };
         loop {
             let next = tokio::time::timeout_at(deadline, proc.lines.recv()).await;
             let line = match next {
@@ -762,9 +804,17 @@ impl Brain {
             };
             let (events, info) = parser.feed(&line);
             for ev in events {
-                turn.take(ev);
+                match turn.take(ev) {
+                    Some(Top::Message) => {
+                        emit(spoken.next_message(), message);
+                        message += 1;
+                    }
+                    Some(Top::Text(t)) => emit(spoken.push(&t), message.max(1)),
+                    None => {}
+                }
             }
             if info.result {
+                emit(spoken.next_message(), message.max(1));
                 let v: Value = serde_json::from_str(&line).unwrap_or(Value::Null);
                 let is_error = v["is_error"].as_bool().unwrap_or(false);
                 let result_text = v["result"].as_str().unwrap_or_default().to_string();
@@ -789,6 +839,7 @@ impl Brain {
                     spoken: split.spoken,
                     tools: turn.tools,
                     end,
+                    streamed,
                 });
             }
         }
@@ -807,8 +858,18 @@ pub(crate) struct TurnText {
     pub(crate) tools: Vec<(String, String)>,
 }
 
+/// What a turn's event meant for the answer being written.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum Top {
+    /// A new top-level assistant message started.
+    Message,
+    /// More text of the current one.
+    Text(String),
+}
+
 impl TurnText {
-    pub(crate) fn take(&mut self, ev: ChatEvent) {
+    /// Take `ev`; what it added to the top-level answer.
+    pub(crate) fn take(&mut self, ev: ChatEvent) -> Option<Top> {
         match ev {
             ChatEvent::AssistantStart {
                 id,
@@ -819,16 +880,18 @@ impl TurnText {
                     self.sub.insert(id);
                 } else if !self.messages.iter().any(|(m, _)| *m == id) {
                     self.messages.push((id, String::new()));
+                    return Some(Top::Message);
                 }
             }
             ChatEvent::TextDelta { id, text } => {
                 if self.sub.contains(&id) {
-                    return;
+                    return None;
                 }
                 match self.messages.iter_mut().find(|(m, _)| *m == id) {
                     Some((_, t)) => t.push_str(&text),
-                    None => self.messages.push((id, text)),
+                    None => self.messages.push((id, text.clone())),
                 }
+                return Some(Top::Text(text));
             }
             ChatEvent::ToolUse {
                 name,
@@ -842,6 +905,7 @@ impl TurnText {
             } => self.after_tools = self.messages.len(),
             _ => {}
         }
+        None
     }
 
     /// The text after the last tool result, else all of it.

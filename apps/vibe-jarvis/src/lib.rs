@@ -63,6 +63,7 @@ pub mod mcp;
 pub mod plan;
 pub mod presence;
 pub mod projects;
+pub mod reply;
 pub mod server;
 pub mod settings;
 pub mod snapshot;

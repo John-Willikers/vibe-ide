@@ -127,10 +127,14 @@ struct Rig {
 /// The app with the fake claude (its answers `delay_ms` late), acks on,
 /// and a voice taking `tts_ms` a piece.
 async fn rig(delay_ms: u64, tts_ms: u64) -> Rig {
+    rig_with(delay_ms, tts_ms, true).await
+}
+
+async fn rig_with(delay_ms: u64, tts_ms: u64, acks: bool) -> Rig {
     setup_env();
     let tmp = tempfile::tempdir().unwrap();
     let mut cfg = app_config(tmp.path(), vec![]);
-    cfg.acks = true;
+    cfg.acks = acks;
     cfg.brain
         .extra_args
         .push(format!("--fake-delay={delay_ms}"));
@@ -293,4 +297,47 @@ async fn no_ack_on_do_it_yes_or_a_dismissal_and_none_when_answers_are_quick() {
     }
     // The first gets one (nothing measured yet); then they're quick.
     assert_eq!(quick.acks().len(), 1, "{:?}", quick.acks());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_first_sentence_is_said_while_sonnet_still_writes() {
+    let r = rig_with(0, 20, false).await;
+    let q = "stream Checking the server now. It looks fine to me. Two sessions are running there.";
+    let started = Instant::now();
+    let j = Arc::clone(&r.jarvis);
+    let asked = tokio::spawn(async move { j.ask(q).await });
+    wait_for("the first sentence said", || {
+        r.tts.said().iter().any(|t| t == "Checking the server now.")
+    })
+    .await;
+    let first = started.elapsed();
+    // The reply isn't finished: no answer in the panel yet, and the rest
+    // not said.
+    assert!(r.jarvis_lines().is_empty(), "{:?}", r.jarvis_lines());
+    assert!(!asked.is_finished());
+    assert!(!r.tts.said().iter().any(|t| t.contains("Two sessions")));
+    let (text, err) = asked.await.unwrap();
+    let whole = started.elapsed();
+    assert!(!err, "{text}");
+    eprintln!("first sentence said after {first:?}, the reply done after {whole:?}");
+    assert!(first < whole / 2, "{first:?} vs {whole:?}");
+    // The full text in the panel; each sentence said once, in order.
+    let spoken_then =
+        "Checking the server now. It looks fine to me. Two sessions are running there.";
+    assert_eq!(text, format!("Full: {spoken_then}"));
+    wait_for("all of it said", || r.tts.said().len() == 3).await;
+    assert_eq!(
+        r.tts.said(),
+        [
+            "Checking the server now.",
+            "It looks fine to me.",
+            "Two sessions are running there."
+        ]
+    );
+    let line = r.jarvis.hub.panel().conversation.last().cloned().unwrap();
+    assert_eq!(line.who, Who::Jarvis);
+    assert_eq!(line.spoken, spoken_then);
+    let answer = r.answer_latencies()[0];
+    eprintln!("end of speech → first sound: {answer:?}");
+    assert!(answer < whole / 2, "{answer:?}");
 }
