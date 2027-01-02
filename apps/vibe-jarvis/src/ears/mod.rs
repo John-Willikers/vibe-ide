@@ -222,6 +222,9 @@ pub fn describe(u: &Utterance) -> String {
     if u.speech_before {
         d.push_str(", someone was talking just before the wake word");
     }
+    if u.barged {
+        d.push_str(", cut in while he talked");
+    }
     if !u.stt.is_empty() {
         d.push_str(&format!(
             "; heard by {}, the text {:.2}s after the speech ended",
@@ -398,13 +401,7 @@ impl Jarvis {
         log(&format!("heard: \"{}\"", u.text), &describe(u));
         // Only the user: other voices (someone in the room, the TV) are
         // dropped.
-        // A line that cut in over him passed the (lenient) barge-in check
-        // already: held to that.
-        let threshold = if u.barged {
-            ears.control.barge_threshold()
-        } else {
-            ears.settings().voice_threshold
-        };
+        let threshold = ears.settings().voice_threshold;
         let voice_ok = match (u.trigger, &u.voice) {
             (Trigger::Hotkey, _) => true,
             (_, VoiceScore::Score(v)) if *v < threshold => {

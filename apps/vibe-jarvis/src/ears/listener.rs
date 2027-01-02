@@ -181,9 +181,9 @@ pub struct Utterance {
     pub stt: String,
     /// From the end of the speech to the text (s).
     pub latency: f32,
-    /// It cut in over him (plain talk that passed the barge-in voice
-    /// check): the voice is held to the barge-in threshold (a short clip
-    /// scores lower).
+    /// It cut in over him (plain talk that passed the lenient barge-in
+    /// voice check, which stopped him); the line itself is held to the
+    /// usual voice threshold like any other.
     pub barged: bool,
 }
 
@@ -233,8 +233,8 @@ struct Capture {
     /// Where the cloud service ended the turn (ring position), if it did
     /// and nobody talked since.
     ended_at: Option<u64>,
-    /// Plain talk over him started it (a barge-in).
-    barged: bool,
+    /// Plain talk over him started it (a barge-in): its voice check.
+    barged: Option<VoiceScore>,
     /// The cloud service's end of turn ended it.
     by_service: bool,
 }
@@ -356,7 +356,7 @@ impl Control {
 
     /// Barge-in's voice threshold: a bit under the usual one (a "hold up"
     /// is short, its score noisier).
-    pub fn barge_threshold(&self) -> f32 {
+    fn barge_threshold(&self) -> f32 {
         self.voice_threshold() * BARGE_FACTOR
     }
 
@@ -698,6 +698,10 @@ impl Listener {
             }
             None => self.wake.push(chunk),
         };
+        // Talk over him is judged afresh each time he talks.
+        if !(self.speaking)() {
+            self.barge_run = None;
+        }
         match self.control.enroll.swap(0, Ordering::SeqCst) {
             ENROLL_START => {
                 self.debug("enrolling: listening to the user's voice", "");
@@ -1068,7 +1072,7 @@ impl Listener {
             over_him: (self.speaking)(),
             cloud,
             ended_at: None,
-            barged: false,
+            barged: None,
             by_service: false,
         });
     }
@@ -1125,7 +1129,7 @@ impl Listener {
         // says (he stops and listens for what's next, as when the phrase
         // comes first): the line isn't transcribed.
         if let Some(p) = spotted
-            && c.barged
+            && let Some(voice) = c.barged.clone()
             && now.saturating_sub(c.start) < samples(BARGE_PHRASE_WITHIN) as u64
         {
             self.debug(
@@ -1137,7 +1141,7 @@ impl Listener {
             } else {
                 self.emit(EarsEvent::Barge {
                     phrase: Some(p),
-                    voice: VoiceScore::NotEnrolled,
+                    voice,
                 });
                 self.set_state(EarsState::Listening, "");
                 self.mode = match c.prev_until {
@@ -1242,12 +1246,16 @@ impl Listener {
         if self.control.muted() || self.control.voiceprint().is_none() {
             return;
         }
-        let Some(onset) = self.run_start() else {
+        let Some((onset, whole)) = self.run_bounds() else {
+            // A real gap: the next talk is a new run.
+            self.barge_run = None;
             return;
         };
-        let tries = match self.barge_run {
-            Some((o, t)) if o == onset => t,
-            _ => 0,
+        // Talk longer than the frames kept: its start slides with every
+        // frame, but it's the same run (checked and settled once).
+        let (onset, tries) = match self.barge_run {
+            Some((o, t)) if o == onset || (!whole && o < onset) => (o, t),
+            _ => (onset, 0),
         };
         self.barge_run = Some((onset, tries));
         if tries >= BARGE_TRIES {
@@ -1297,6 +1305,7 @@ impl Listener {
             ),
             "",
         );
+        let voice_of_barge = voice.clone();
         self.emit(EarsEvent::Barge {
             phrase: None,
             voice,
@@ -1309,7 +1318,7 @@ impl Listener {
         let start = onset.saturating_sub(samples(ONSET_LEAD) as u64);
         self.capture(trigger, start, true, false);
         if let Mode::Capture(c) = &mut self.mode {
-            c.barged = true;
+            c.barged = Some(voice_of_barge);
         }
     }
 
@@ -1317,6 +1326,13 @@ impl Listener {
     /// the newest voiced frame over gaps under [`RUN_GAP`] frames. `None`:
     /// nobody is talking (the newest frames are quiet).
     fn run_start(&self) -> Option<u64> {
+        self.run_bounds().map(|(start, _)| start)
+    }
+
+    /// [`run_start`](Self::run_start), and whether the run's whole start
+    /// is in the frames kept (a gap before it was seen); false: it began
+    /// before them (talk longer than [`VOICED_KEPT`] frames).
+    fn run_bounds(&self) -> Option<(u64, bool)> {
         let n = self.voiced.len();
         let last = self.voiced.iter().rposition(|v| *v)?;
         if n - 1 - last >= RUN_GAP {
@@ -1324,6 +1340,7 @@ impl Listener {
         }
         let mut start = last;
         let mut gap = 0;
+        let mut whole = false;
         for i in (0..last).rev() {
             if self.voiced[i] {
                 start = i;
@@ -1331,11 +1348,13 @@ impl Listener {
             } else {
                 gap += 1;
                 if gap >= RUN_GAP {
+                    whole = true;
                     break;
                 }
             }
         }
-        Some(self.voiced_end.saturating_sub(((n - start) * FRAME) as u64))
+        let pos = self.voiced_end.saturating_sub(((n - start) * FRAME) as u64);
+        Some((pos, whole || n < VOICED_KEPT))
     }
 
     /// The audio a barge-in's voice is checked on: from `from` (where the
@@ -1383,6 +1402,9 @@ impl Listener {
         let quiet =
             self.ring.end().saturating_sub(c.last_voiced) as f32 / vibe_voice::SAMPLE_RATE as f32;
         let mut heard = c.stt.finish();
+        if let Some(note) = c.stt.take_note() {
+            self.debug(&note, "");
+        }
         if c.cloud
             && let Some(why) = c.stt.failed()
         {
@@ -1403,11 +1425,9 @@ impl Listener {
         let audio = self.ring.since(c.start);
         let secs = audio.len() as f32 / vibe_voice::SAMPLE_RATE as f32;
         let voice = self.voice_score(&audio);
-        let threshold = if c.barged {
-            self.control.barge_threshold()
-        } else {
-            self.control.voice_threshold()
-        };
+        // Every line is held to the usual threshold (the lenient one only
+        // decides whether talk stops him).
+        let threshold = self.control.voice_threshold();
         let turn = self.in_conv
             && match (&voice, c.trigger) {
                 (_, Trigger::Hotkey) => true,
@@ -1433,7 +1453,7 @@ impl Listener {
             turn,
             stt,
             latency,
-            barged: c.barged,
+            barged: c.barged.is_some(),
         }));
     }
 }

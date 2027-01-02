@@ -191,8 +191,9 @@ toasts.
   there was at least 0.5 s of quiet (2.5 s of quiet ends it whatever the
   service says); one session per line (the ring buffer hides the
   connection time, and AssemblyAI bills a session's whole length). A cloud
-  that fails (no key, a refused key, no network, a dropped session) hears
-  nothing of the line: the local recognizer hears all of it from its start,
+  that fails (no key, a refused key, no network, a dropped session, a
+  turn it never finished or no final text within 2.5 s of the end) hears
+  nothing of the line (its session is dropped, queued audio unsent): the local recognizer hears all of it from its start,
   silently, the Debug log saying "the cloud speech to text failed: this
   line is heard locally" and why. A local line ends after 1.4 s of quiet
   (pauses mid-sentence run 0.6 to 1.2 s). Privacy stays as it was: the
@@ -263,8 +264,10 @@ toasts.
   threshold (0.8 × the voice threshold), again after 0.8 and 1.2 s;
   "barge-in: you talked over him (voice 0.62, after 0.4 s of talk)" in
   the Debug log, or "barge-in ignored: talk in another voice while he
-  talked (0.14 < 0.40)" (the TV, a friend on Discord: he goes on). Such a
-  line is held to the barge-in threshold. "Hold up" / "stop" / "wait" on
+  talked (0.14 < 0.40)" (the TV, a friend on Discord: he goes on;
+  a long run of talk is checked three times, then left alone till a
+  pause). The lenient threshold only decides whether talk stops him: the
+  line itself is held to the usual voice threshold. "Hold up" / "stop" / "wait" on
   their own then just stop him and he listens on; anything longer is the
   user's next line. Only with a voiceprint, never while muted. The
   spotted phrases still work too ("Jarvis, stop" / "hold up" stop him and

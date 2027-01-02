@@ -109,6 +109,10 @@ pub trait Stt: Send {
     fn failed(&mut self) -> Option<String> {
         None
     }
+    /// Something to say in the debug log about the last `finish`.
+    fn take_note(&mut self) -> Option<String> {
+        None
+    }
     /// What it is, for the debug log.
     fn label(&self) -> String {
         "local".into()

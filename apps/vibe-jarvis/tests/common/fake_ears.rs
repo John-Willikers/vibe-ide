@@ -26,6 +26,8 @@ pub struct FakeEngines {
     pub check_fails: Arc<std::sync::atomic::AtomicBool>,
     /// The audio each local transcription got, one per utterance.
     pub audio: Arc<Mutex<Vec<Vec<f32>>>>,
+    /// Voice checks run.
+    pub checks: Arc<std::sync::atomic::AtomicUsize>,
 }
 
 impl FakeEngines {
@@ -88,11 +90,15 @@ impl Stt for FakeStt {
 /// at a right angle.
 pub struct Pitch;
 
-/// [`Pitch`], unless the engines say the check fails.
-struct MaybePitch(Arc<std::sync::atomic::AtomicBool>);
+/// [`Pitch`], unless the engines say the check fails; counted.
+struct MaybePitch(
+    Arc<std::sync::atomic::AtomicBool>,
+    Arc<std::sync::atomic::AtomicUsize>,
+);
 
 impl VoiceCheck for MaybePitch {
     fn embed(&self, s: &[f32]) -> Result<Vec<f32>, String> {
+        self.1.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         if self.0.load(std::sync::atomic::Ordering::SeqCst) {
             return Err("the speaker model failed".into());
         }
@@ -130,7 +136,10 @@ impl Engines for FakeEngines {
         }))
     }
     fn voice(&self) -> Result<Arc<dyn VoiceCheck>, String> {
-        Ok(Arc::new(MaybePitch(Arc::clone(&self.check_fails))))
+        Ok(Arc::new(MaybePitch(
+            Arc::clone(&self.check_fails),
+            Arc::clone(&self.checks),
+        )))
     }
 }
 

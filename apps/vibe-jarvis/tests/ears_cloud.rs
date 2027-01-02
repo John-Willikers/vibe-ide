@@ -57,6 +57,8 @@ struct Script {
     refuse: bool,
     /// A turn ends after this much quiet audio (ms) following talk.
     end_after_ms: u32,
+    /// Never answer the client's end (commit / Terminate).
+    silent_end: bool,
 }
 
 fn mock(script: Script) -> Mock {
@@ -140,6 +142,9 @@ fn serve(conn: TcpStream, script: Script, m: &Mock) {
         let pcm = match (&msg, script.proto) {
             (Message::Text(t), Proto::Scribe) => {
                 let v: serde_json::Value = serde_json::from_str(t.as_str()).unwrap();
+                if v["commit"] == true && script.silent_end {
+                    continue;
+                }
                 if v["commit"] == true {
                     // The client's end: nothing in progress to add.
                     ws.close(None).ok();
@@ -212,8 +217,19 @@ fn serve(conn: TcpStream, script: Script, m: &Mock) {
 /// silence fallback is out of reach: the mock gets audio at near real
 /// time, the scripted microphone plays four times faster).
 async fn cloud_rig(url: &str, model: &str) -> (Rig, FakeEngines) {
-    let (r, e) = fake_rig_tuned(false, true, |l| {
-        l.cloud_max_silence = Duration::from_secs(60);
+    cloud_rig_with(url, model, true, Duration::from_secs(60)).await
+}
+
+/// [`cloud_rig`], enrolled or not, a cloud line ending after
+/// `max_silence` of quiet whatever the service says.
+async fn cloud_rig_with(
+    url: &str,
+    model: &str,
+    enrolled: bool,
+    max_silence: Duration,
+) -> (Rig, FakeEngines) {
+    let (r, e) = fake_rig_tuned(false, enrolled, |l| {
+        l.cloud_max_silence = max_silence;
         l.max_utterance = Duration::from_secs(60);
     })
     .await;
@@ -242,6 +258,7 @@ async fn the_cloud_hears_the_lines_and_nothing_is_streamed_while_idle() {
         proto: Proto::Scribe,
         refuse: false,
         end_after_ms: 600,
+        silent_end: false,
     });
     let (r, e) = cloud_rig(&m.url, SCRIBE).await;
     assert_eq!(
@@ -292,6 +309,7 @@ async fn assemblyais_end_of_turn_ends_the_line() {
         proto: Proto::AssemblyAi,
         refuse: false,
         end_after_ms: 400,
+        silent_end: false,
     });
     let (r, e) = cloud_rig(&m.url, ASSEMBLYAI).await;
     m.will_say("Hey Jarvis, what's running?");
@@ -311,6 +329,7 @@ async fn a_refused_key_or_no_service_falls_back_to_local_for_the_line() {
         proto: Proto::Scribe,
         refuse: true,
         end_after_ms: 600,
+        silent_end: false,
     });
     let (r, e) = cloud_rig(&m.url, SCRIBE).await;
     e.will_hear("A jarvis what's running", 0.8);
@@ -360,6 +379,7 @@ async fn a_pause_mid_sentence_stays_one_cloud_line() {
         proto: Proto::Scribe,
         refuse: false,
         end_after_ms: 1500,
+        silent_end: false,
     });
     let (r, _e) = cloud_rig(&m.url, SCRIBE).await;
     m.will_say("Hey Jarvis, what's running?");
@@ -381,4 +401,91 @@ async fn a_pause_mid_sentence_stays_one_cloud_line() {
     let lines = heard_lines(&r);
     assert_eq!(lines.len(), 2, "{lines:#?}");
     assert!(heard_secs(&lines[1]) > 3.3, "{}", lines[1]);
+}
+
+#[tokio::test]
+async fn another_voice_heard_by_the_cloud_isnt_answered() {
+    let m = mock(Script {
+        proto: Proto::Scribe,
+        refuse: false,
+        end_after_ms: 600,
+        silent_end: false,
+    });
+    let (r, _e) = cloud_rig(&m.url, SCRIBE).await;
+    // The TV says the wake word: the line goes to the cloud (a wake), and
+    // the voice check on its audio drops it.
+    m.will_say("Hey Jarvis, what's running?");
+    r.mic.play(&wake(OTHER_HZ));
+    r.wait_log("ignored: another voice").await;
+    r.wait_idle().await;
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert_eq!(answers(&r), 0, "{:#?}", r.conv());
+    let line = heard_lines(&r).pop().unwrap();
+    assert!(line.contains("heard by cloud"), "{line}");
+}
+
+#[tokio::test]
+async fn without_a_voiceprint_only_wakes_go_to_the_cloud() {
+    let m = mock(Script {
+        proto: Proto::Scribe,
+        refuse: false,
+        end_after_ms: 600,
+        silent_end: false,
+    });
+    let (r, e) = cloud_rig_with(&m.url, SCRIBE, false, Duration::from_secs(60)).await;
+    // A reply after he speaks up (no wake word, no voiceprint): never
+    // streamed (and ignored).
+    r.jarvis.on_host_event("box", &done("s1", "Fix the parser"));
+    r.wait_log("follow-up: listening").await;
+    e.will_hear("Sure merge it now", 0.8);
+    r.mic.play(&talk(USER_HZ));
+    r.wait_log("ignored: no voiceprint, conversation lines need one")
+        .await;
+    assert_eq!(m.sessions(), 0);
+    let line = heard_lines(&r).pop().unwrap();
+    assert!(line.contains("heard by local"), "{line}");
+    // The wake word still goes to the cloud.
+    r.wait_idle().await;
+    m.will_say("Hey Jarvis, what's running?");
+    r.mic.play(&wake(USER_HZ));
+    r.wait_said(Who::Jarvis, "You asked: What's running").await;
+    assert_eq!(m.sessions(), 1);
+}
+
+#[tokio::test]
+async fn a_turn_the_service_never_finishes_is_heard_locally() {
+    // Never ends a turn, never answers the end: only "hey" so far.
+    let m = mock(Script {
+        proto: Proto::Scribe,
+        refuse: false,
+        end_after_ms: u32::MAX,
+        silent_end: true,
+    });
+    let (r, e) = cloud_rig_with(&m.url, SCRIBE, true, Duration::from_millis(1500)).await;
+    e.will_hear("A jarvis what's running", 0.8);
+    r.mic.play(&wake(USER_HZ));
+    r.wait_said(Who::Jarvis, "You asked: What's running").await;
+    let why = r
+        .ears_log()
+        .into_iter()
+        .find(|l| l.starts_with("the cloud speech to text failed"))
+        .unwrap();
+    assert!(why.contains("never finished the turn"), "{why}");
+    let line = heard_lines(&r).pop().unwrap();
+    assert!(line.contains("heard by local"), "{line}");
+    // Answered once, with the whole line (not the cloud's "hey").
+    assert_eq!(answers(&r), 1, "{:#?}", r.conv());
+    assert!(toned_secs(&e.last_audio()) > 1.4);
+}
+
+fn done(session: &str, title: &str) -> vibe_jarvis::snapshot::HostEvent {
+    vibe_jarvis::snapshot::HostEvent {
+        at_ms: vibe_client::jarvis::now_ms(),
+        kind: vibe_jarvis::snapshot::HostEventKind::SessionDone,
+        session_id: Some(session.into()),
+        project_id: None,
+        title: title.into(),
+        body: String::new(),
+        background: false,
+    }
 }

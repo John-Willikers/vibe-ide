@@ -797,3 +797,23 @@ async fn a_do_it_read_back_keeps_it_open_and_a_dismiss_drops_it() {
         "{log:#?}"
     );
 }
+
+#[tokio::test]
+async fn long_talk_in_another_voice_is_checked_a_few_times_then_left_alone() {
+    let (r, e) = fake_rig(true).await;
+    r.jarvis.hub.notice("A very long brief, boss.");
+    r.wait("him talking", || r.jarvis.hub.is_speaking()).await;
+    let checks = || e.checks.load(std::sync::atomic::Ordering::SeqCst);
+    let before = checks();
+    // 9 s of someone else talking without a break: longer than the voice
+    // activity kept (5 s), so its start slides; still one run, settled
+    // after three checks.
+    r.mic.play(&tone(OTHER_HZ, 0.08, 9.0));
+    r.wait_log("barge-in ignored: talk in another voice").await;
+    r.wait_idle().await;
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert!(r.jarvis.hub.is_speaking());
+    let ran = checks() - before;
+    assert!(ran <= 3, "the voice check ran {ran} times");
+    assert!(heard_lines(&r).is_empty(), "{:#?}", r.ears_log());
+}

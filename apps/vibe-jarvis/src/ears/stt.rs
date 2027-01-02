@@ -10,6 +10,7 @@
 //! bills a session's whole length, so none is kept open between lines.
 
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -144,6 +145,8 @@ struct Shared {
     /// The service ended the speaker's turn ([`CloudStream::turn_ended`]).
     ended: bool,
     failed: Option<String>,
+    /// For the debug log, once (a text kept after a slow finish).
+    note: Option<String>,
 }
 
 enum Cmd {
@@ -159,6 +162,9 @@ pub struct CloudStt {
     done: mpsc::Receiver<Result<String, String>>,
     shared: Arc<Mutex<Shared>>,
     label: String,
+    /// Nobody reads this line any more (it was heard locally, or dropped):
+    /// the session's thread stops streaming (billed) audio and closes.
+    cancelled: Arc<AtomicBool>,
 }
 
 fn lock(s: &Mutex<Shared>) -> std::sync::MutexGuard<'_, Shared> {
@@ -173,11 +179,13 @@ impl CloudStt {
         let shared = Arc::new(Mutex::new(Shared::default()));
         let label = format!("cloud: {}", model_label(&opts.model));
         let sh = Arc::clone(&shared);
+        let cancelled = Arc::new(AtomicBool::new(false));
+        let cancel = Arc::clone(&cancelled);
         let spawned = std::thread::Builder::new()
             .name("jarvis-ears-cloud".into())
             .spawn(move || {
                 let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                    session(&opts, &rx, &sh, &done_tx)
+                    session(&opts, &rx, &sh, &done_tx, &cancel)
                 }));
                 let why = match r {
                     Ok(Ok(())) => return,
@@ -196,7 +204,14 @@ impl CloudStt {
             done,
             shared,
             label,
+            cancelled,
         }
+    }
+}
+
+impl Drop for CloudStt {
+    fn drop(&mut self) {
+        self.cancelled.store(true, Ordering::SeqCst);
     }
 }
 
@@ -206,6 +221,7 @@ fn session(
     rx: &mpsc::Receiver<Cmd>,
     shared: &Mutex<Shared>,
     done: &mpsc::Sender<Result<String, String>>,
+    cancelled: &AtomicBool,
 ) -> Result<(), String> {
     let t = Instant::now();
     let mut stream = CloudStream::connect(opts).map_err(|e| e.to_string())?;
@@ -220,6 +236,14 @@ fn session(
         s.ended = stream.turn_ended();
     };
     loop {
+        // Opened too late, or given up on: the audio queued isn't sent.
+        if cancelled.load(Ordering::SeqCst) {
+            log::info!(
+                "ears: cloud session: the line no longer needs it ({:.2?} after it began)",
+                t.elapsed()
+            );
+            return Ok(());
+        }
         match rx.recv_timeout(READ_EVERY) {
             Ok(Cmd::Audio(mut audio)) => {
                 // Whatever else is queued goes in the same push.
@@ -261,6 +285,11 @@ fn end(mut stream: CloudStream, done: &mpsc::Sender<Result<String, String>>) -> 
         return Ok(());
     }
     let text = stream.finish().map_err(|e| e.to_string())?;
+    if !stream.turn_ended() {
+        // The last words never came (only the text so far): the line may
+        // stop mid-sentence, so it's heard locally instead.
+        return Err("the service never finished the turn".into());
+    }
     let _ = done.send(Ok(text));
     Ok(())
 }
@@ -295,17 +324,26 @@ impl Stt for CloudStt {
                 Heard::default()
             }
             Err(_) => {
+                self.cancelled.store(true, Ordering::SeqCst);
                 let mut s = lock(&self.shared);
-                if s.failed.is_none() && s.text.trim().is_empty() {
-                    s.failed = Some(format!(
-                        "no answer within {:.1} s",
+                if s.failed.is_none() && s.ended && !s.text.trim().is_empty() {
+                    // The service had finished the turn: its text stands.
+                    s.note = Some(format!(
+                        "the cloud's last words didn't come within {:.1} s: kept the turn it \
+                         had finished",
                         FINISH_TIMEOUT.as_secs_f32()
                     ));
+                    return Heard {
+                        text: s.text.clone(),
+                        confidence: None,
+                    };
                 }
-                Heard {
-                    text: s.text.clone(),
-                    confidence: None,
-                }
+                // A turn in progress: the text may stop mid-sentence, so
+                // the whole line is heard locally instead.
+                s.failed.get_or_insert_with(|| {
+                    format!("no final text within {:.1} s", FINISH_TIMEOUT.as_secs_f32())
+                });
+                Heard::default()
             }
         }
     }
@@ -316,6 +354,10 @@ impl Stt for CloudStt {
 
     fn failed(&mut self) -> Option<String> {
         lock(&self.shared).failed.clone()
+    }
+
+    fn take_note(&mut self) -> Option<String> {
+        lock(&self.shared).note.take()
     }
 
     fn label(&self) -> String {
