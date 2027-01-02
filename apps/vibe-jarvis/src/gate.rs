@@ -149,18 +149,16 @@ const NEGATION_GAP: [&str; 8] = ["to", "ever", "any", "a", "the", "need", "you",
 /// most two [`NEGATION_GAP`] words between.
 pub fn negated_at(before: &str) -> bool {
     let clause = before
-        .rfind(|c: char| matches!(c, '.' | ',' | ';' | ':' | '!' | '?' | '\n' | '&' | '|'))
+        .rfind(['.', ',', ';', ':', '!', '?', '\n', '&', '|'])
         .map_or(before, |i| &before[i + 1..]);
     let w = words(clause);
-    let mut gap = 0;
-    for x in w.iter().rev() {
+    for (gap, x) in w.iter().rev().enumerate() {
         if NEGATIONS.contains(&x.as_str()) {
             return true;
         }
         if gap == 2 || !NEGATION_GAP.contains(&x.as_str()) {
             return false;
         }
-        gap += 1;
     }
     false
 }

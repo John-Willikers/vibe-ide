@@ -670,7 +670,15 @@ pub fn render_panel(
                         .font_weight(FontWeight::SEMIBOLD)
                         .child("Jarvis"),
                 )
-                .child(div().size(px(7.)).rounded_full().bg(dot)),
+                .child(div().size(px(7.)).rounded_full().bg(dot))
+                .when(status.safety.skip_permissions, |el| {
+                    el.child(
+                        div()
+                            .text_xs()
+                            .text_color(theme.danger)
+                            .child("Skip permissions on"),
+                    )
+                }),
         )
         .child(
             h_flex()
@@ -754,7 +762,7 @@ pub fn render_panel(
         .child(logic::voice_text(&status.voice));
     // Tabs.
     let weak = center.downgrade();
-    let mut tabs = h_flex().gap_1();
+    let mut tabs = h_flex().gap_1().flex_wrap();
     for tab in Tab::ALL {
         let count = match tab {
             Tab::Held => Some(status.held.len()),
@@ -783,6 +791,7 @@ pub fn render_panel(
         Tab::Jobs => render_jobs(center, state, &c.expanded_jobs, cx),
         Tab::Voice => render_voice(state, center, cx),
         Tab::Ears => render_ears(state, center, cx),
+        Tab::Safety => render_safety(state, center, cx),
         Tab::Debug => render_debug(state, cx),
     };
     // On the Jobs tab too: that's where a "want it?" is answered.
@@ -1475,6 +1484,81 @@ fn render_voice(state: &PanelState, center: &Entity<JarvisCenter>, cx: &App) -> 
 
 /// The Held tab: why they wait, Go ahead / Drop all, and the items in
 /// the order he'll say them.
+/// The Safety tab: skip permissions (off by default), with its warning.
+fn render_safety(state: &PanelState, center: &Entity<JarvisCenter>, cx: &App) -> AnyElement {
+    let theme = cx.theme();
+    let on = state.status.safety.skip_permissions;
+    let weak = center.downgrade();
+    let toggle = Switch::new("jarvis-skip-permissions")
+        .checked(on)
+        .on_click(move |_, _, cx| {
+            let settings = vibe_client::jarvis::SafetySettings {
+                skip_permissions: !on,
+            };
+            let _ = weak.update(cx, |c, _| c.send(Request::SetSafety { settings }));
+        });
+    let note = |text: &'static str| {
+        div()
+            .text_xs()
+            .text_color(theme.muted_foreground)
+            .child(text)
+    };
+    v_flex()
+        .size_full()
+        .gap_3()
+        .child(
+            h_flex().gap_2().child(toggle).child(
+                div()
+                    .text_sm()
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .child("Skip permissions"),
+            ),
+        )
+        .child(note(
+            "Off (the default): Jarvis does what you ask him straight out (a search, a merge, \
+             ending a session you named) and asks first only for risky things you didn't ask \
+             for: sending a message, buying something, deleting.",
+        ))
+        .child(
+            v_flex()
+                .gap_1()
+                .p_2()
+                .rounded_md()
+                .border_1()
+                .border_color(theme.danger)
+                .child(
+                    h_flex()
+                        .gap_1p5()
+                        .text_sm()
+                        .text_color(theme.danger)
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .child(Icon::new(Lucide::TriangleAlert).small())
+                        .child("Dangerous: like Claude Code's --dangerously-skip-permissions"),
+                )
+                .child(div().text_xs().child(
+                    "On: every risky step runs without a question, even ones you didn't ask \
+                     for: messages get sent, purchases made, branches merged, sessions ended, \
+                     force-pushes allowed. A web page or message on screen that tricks him \
+                     into one isn't stopped. Each one is logged in the Debug log.",
+                ))
+                .child(div().text_xs().child(
+                    "Permanent deletes are refused outright while it's on, even when you ask: \
+                     Shift+Delete, rm -rf and other deleting commands, emptying the Recycle \
+                     Bin, uninstalling or formatting, discarding unsaved work or a branch. \
+                     Turn this off to have him ask you, or do those yourself.",
+                )),
+        )
+        .when(on, |el| {
+            el.child(
+                div()
+                    .text_xs()
+                    .text_color(theme.warning)
+                    .child("Skip permissions is on."),
+            )
+        })
+        .into_any_element()
+}
+
 fn render_held(state: &PanelState, center: &Entity<JarvisCenter>, cx: &App) -> AnyElement {
     let theme = cx.theme();
     let list = render_simple_list(
