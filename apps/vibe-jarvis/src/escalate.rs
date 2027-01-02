@@ -182,7 +182,10 @@ pub const OPUS_PHRASES: [&str; 11] = [
     "use opus",
 ];
 
-/// Phrases that offer Fable (still only on a yes), longest first.
+/// Phrases that ask for Fable, longest first: in a plain request ("bring
+/// out Fable on the audit") the job starts; in a question or with a "don't"
+/// ("should we use Fable?", "don't use Fable") it is only offered
+/// ([`crate::authorize::plainly_asks`]).
 pub const FABLE_PHRASES: [&str; 6] = [
     "bring out the fable",
     "bring out fable",
@@ -194,7 +197,8 @@ pub const FABLE_PHRASES: [&str; 6] = [
 
 /// "think hard on this" (Opus) or "bring out Fable" (Fable) in `text`:
 /// which tier and the rest of the request. The Fable phrases win (the
-/// bigger ask), and Fable is still only offered.
+/// bigger ask); whether Fable then starts is the app's call (see
+/// [`FABLE_PHRASES`]).
 pub fn override_of(text: &str) -> Option<Override> {
     // ASCII lower case keeps byte offsets, so the rest comes from `text`.
     let lower = text.to_ascii_lowercase();

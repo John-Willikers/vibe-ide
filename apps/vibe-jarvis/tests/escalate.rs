@@ -297,6 +297,28 @@ async fn override_phrases_pick_the_tier() {
         1,
         "{models:?}"
     );
+    // A question or a "don't" with the phrase: only offered, nothing runs.
+    for (line, id) in [
+        ("should we use fable on the whole codebase audit?", "j4"),
+        ("don't use fable on the whole codebase audit", "j5"),
+    ] {
+        let a = ask_ok(&jarvis, line).await;
+        assert_eq!(a, FABLE_ASK, "{line}");
+        assert_eq!(job(&jarvis, id).state, JobState::Offered, "{line}");
+        assert_eq!(
+            ask_ok(&jarvis, "nah").await,
+            "Alright, boss, I'll leave it."
+        );
+    }
+    tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+    assert_eq!(jobs_run(tmp.path()).len(), 3, "a Fable job ran unasked");
+    assert!(
+        action_log(&jarvis)
+            .iter()
+            .any(|t| t.starts_with("escalate (fable): asked: 'don't use fable")),
+        "{:?}",
+        action_log(&jarvis)
+    );
     // No request at all: asks what.
     let tmp2 = tempfile::tempdir().unwrap();
     let (fresh, _ui) = started(tmp2.path()).await;

@@ -55,30 +55,45 @@ toasts.
     text, an announcement, a session's transcript or the planner's answer:
     none of those reach the gate. Words spent on something else (a hold
     phrase, a Fable offer's answer, an override) authorize nothing. First a
-    deterministic rule table (`authorize::FAMILIES`, unit-tested): the
-    action's verb family in a line that asks for something (not a question
-    like "how's the Dale work?" or "should we merge it?", not negated):
-    merge / land / ship; end / close / stop; discard / scrap / throw away /
-    delete … the branch; publish / create … the issues / file them;
-    start / spin up / work on (a batch); Fable; for a risky prompt or
-    answer, the same risk in your words ("let it delete the build folder").
-    And the target: named in your words this turn (the session's title,
-    gist card words, project, branch, id; it must fit that session better
-    than any other), or the one thing just discussed ("merge it" after
-    "how's the Dale work?", the session he just spoke up about, the current
-    Plan thread for "publish those drafts"); issues all named, or "all" /
-    "those" / plural for a batch. The rule is decisive the other way too:
-    another verb ("end the Dale one" isn't a discard; "discard it" covers
-    ending it), another or ambiguous target, more issues than named, a
-    retry nobody asked for (after a failure, the same action needs your
-    words after it: "try again"). What the rule can't settle (and any risky tool
-    no rule knows, like a desktop action: `authorize::Family::Other`) goes to a
-    one-off Haiku check (`claude -p --model haiku`, no tools, 3 s) that
-    gets only your verbatim lines and the action's read-back and answers
-    AUTHORIZED or NOT; an error or a slow answer is NOT (it asks). Fable is
-    asked for by name only (no check): "bring out Fable" / "have Fable look
-    at it" starts the job, no "want it?"; a Fable job Jarvis offers himself
-    still waits for your yes.
+    deterministic rule table (`authorize::FAMILIES`, unit-tested). A line
+    counts only when it asks for something: not a question ("how's the Dale
+    work?", "should we / why'd you / do you think we should merge it", and
+    any typed line with a "?" unless it starts "can / could / would / will
+    you"). Any no, don't, not, never, nah, wait, hold, cancel, later, yet,
+    stop, can't, won't, without… anywhere in your words this turn and the
+    rule never says yes ("merge it. wait, no", "hold off on merging", "I
+    don't think we should merge yet"). The verb families: merge / land /
+    ship; end / close / finish (not "stop" or "kill": stopping is the
+    everyday stop_session, which keeps the worktree); discard / scrap /
+    throw away / delete … the branch; publish / create … the issues / file
+    them; start / spin up / work on (a batch); Fable. A risky prompt or
+    answer needs the same risk in your words and what the command acts on
+    too ("let it delete the build folder" allows `rm -rf build`, never
+    `rm -rf ~` or `git clean -fdx /`: those go to the check). The target:
+    named in your words this turn (the session's title, its gist card's
+    title and keywords, project, branch, id, issues; it must fit that
+    session better than any other), or the one thing just discussed: a
+    session your words named this turn, else the single session the brain's
+    tools read last turn (so "how's the Dale work?" then "merge it" merges
+    it; the brain's pick becomes "it" only from the next turn, after you've
+    heard about it), the session he just spoke up about, the current Plan
+    thread for "publish those drafts". A batch needs every issue named, or
+    "all" / "every" / "each" ("both" for two); "the tray issues" or "those"
+    go to the check. The rule is decisive the other way too: another verb
+    ("end the Dale one" isn't a discard; "discard it" covers ending it),
+    another or ambiguous target, more issues than named, a retry nobody
+    asked for (after a failure, the same action needs your words after it:
+    "try again"). What the rule can't settle (and any risky tool no rule
+    knows, like a desktop action: `authorize::Family::Other`) goes to a
+    one-off Haiku check (`claude -p --model haiku`, no tools, 8 s) that
+    gets only your verbatim lines and the action's read-back, both with
+    `&`, `<`, `>` escaped (a session title, an issue title, a permission
+    prompt or screen text can't close the tags), and must answer exactly
+    AUTHORIZED (anything else, an error or a slow answer is NOT: it asks).
+    Fable is asked for by name only (no check): "bring out Fable" / "have
+    Fable look at it" starts the job, no "want it?"; with a question or a
+    no ("should we use Fable?", "don't use Fable on this") it's only
+    offered, and a Fable job Jarvis offers himself waits for your yes.
   - Asked first: the tool returns a short question and a confirmation id;
     `confirm(id)` runs it only when your next words after the question are
     a clear yes ("yeah", "go ahead", "do it"; Claude confirming on its own

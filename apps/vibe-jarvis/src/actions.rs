@@ -569,21 +569,24 @@ pub fn live_sessions(hands: &Hands<'_>) -> Vec<(String, Vec<String>)> {
     out
 }
 
-/// The risk in a risky prompt or answer ([`risky_text`]), from the exact
-/// call (a pinned permission prompt's own words too).
-fn risk_of(pool: &HostPool, name: &str, exact: &Value) -> &'static str {
-    let text = match name {
-        START_SESSION | OPEN_GUI => arg(exact, "prompt").and_then(risky_text),
-        _ => arg(exact, "answer").and_then(risky_text).or_else(|| {
+/// The risk in a risky prompt or answer ([`risky_text`]) and the risky
+/// words themselves, from the exact call (a pinned permission prompt's
+/// own words too).
+fn risk_of(pool: &HostPool, name: &str, exact: &Value) -> (&'static str, String) {
+    let of = |t: &str| risky_text(t).map(|why| (why, t.to_string()));
+    let found = match name {
+        START_SESSION | OPEN_GUI => arg(exact, "prompt").and_then(of),
+        _ => arg(exact, "answer").and_then(of).or_else(|| {
             let (slot, s) = session_of(pool, exact).ok()?;
             let ask = match arg(exact, "request_id") {
                 Some(rid) => slot.lock().permissions.get(rid).cloned(),
                 None => waiting_permission(&slot, &s.id),
             }?;
             risky_text(&format!("{} {}", ask.tool_name, ask.summary))
+                .map(|why| (why, ask.summary.clone()))
         }),
     };
-    text.unwrap_or("it is risky")
+    found.unwrap_or(("it is risky", String::new()))
 }
 
 /// Risky call `name(exact)` (made exact by [`prepare`]) as the authorizer
@@ -606,6 +609,12 @@ pub fn action_of(
             names: Vec::new(),
         },
     };
+    let mut command = String::new();
+    let mut risk = || {
+        let (why, text) = risk_of(pool, name, exact);
+        command = text;
+        Family::Risk(why)
+    };
     let (family, target) = match name {
         MERGE if exact.get("pull_request").and_then(Value::as_bool) == Some(true) => {
             (Family::PullRequest, session_target())
@@ -613,7 +622,7 @@ pub fn action_of(
         MERGE => (Family::Merge, session_target()),
         END_SESSION => (Family::End, session_target()),
         DISCARD_BRANCH => (Family::Discard, session_target()),
-        ANSWER_PROMPT => (Family::Risk(risk_of(pool, name, exact)), session_target()),
+        ANSWER_PROMPT => (risk(), session_target()),
         START_SESSION | OPEN_GUI => {
             let host = arg(exact, "host").unwrap_or_default();
             let id = arg(exact, "project").unwrap_or_default();
@@ -624,7 +633,7 @@ pub fn action_of(
                 .and_then(|s| s.lock().projects.iter().find(|p| p.id == id).cloned())
                 .map_or_else(|| id.to_string(), |p| p.name);
             (
-                Family::Risk(risk_of(pool, name, exact)),
+                risk(),
                 Target::Project {
                     names: crate::authorize::names_of(&[&project]),
                 },
@@ -669,6 +678,7 @@ pub fn action_of(
         family,
         target,
         readback: readback.to_string(),
+        command,
     }
 }
 

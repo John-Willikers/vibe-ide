@@ -795,17 +795,23 @@ impl Jarvis {
             );
         };
         self.jobs.take_turn_lines();
+        // "Bring out Fable": the user asked for it, no "want it?". But
+        // "don't use Fable on this" or "should we use Fable?" only offers.
+        let asked = o.tier != crate::escalate::Tier::Fable || crate::authorize::plainly_asks(line);
         if o.tier == crate::escalate::Tier::Fable {
-            // "Bring out Fable": the user asked for it, no "want it?".
-            self.hub.debug(
-                DebugKind::Action,
-                &format!(
+            let what = if asked {
+                format!(
                     "escalate (fable): authorized by: '{}' (rule: the user's own \"{}\")",
                     crate::hub::clip(line.trim(), 200),
                     o.phrase
-                ),
-                &request,
-            );
+                )
+            } else {
+                format!(
+                    "escalate (fable): asked: '{}' isn't a plain request (offered)",
+                    crate::hub::clip(line.trim(), 200)
+                )
+            };
+            self.hub.debug(DebugKind::Action, &what, &request);
         }
         let said = self.jobs.escalate(
             crate::escalate::EscalateArgs {
@@ -813,7 +819,7 @@ impl Jarvis {
                 tier: o.tier,
                 reason: format!("the user said \"{}\"", o.phrase),
             },
-            true,
+            asked,
         );
         let lines = self.jobs.take_turn_lines();
         if lines.is_empty() {
@@ -968,7 +974,7 @@ impl Jarvis {
                     if verdict == crate::work::Verdict::One
                         && let Some(m) = matches.first()
                     {
-                        self.found_work(query, &m.card.host, &m.card.session_id);
+                        self.found_work(&m.card.host, &m.card.session_id);
                     }
                 }
                 crate::hub::clip(&text, crate::tools::MAX_RESULT)
@@ -1029,25 +1035,33 @@ impl Jarvis {
         (text, is_error)
     }
 
-    /// `find_work(query)` found one clear match, session `session` on
-    /// `host`: discussed now when the query is the user's own words this
-    /// turn ("how's the Dale work? merge it if it's done"), else from the
-    /// next turn on.
-    fn found_work(&self, query: &str, host: &str, session: &str) {
+    /// `find_work` found one clear match, session `session` on `host`:
+    /// discussed now when the user's own words this turn name that
+    /// session (its own names, not the brain's query: "how's the Dale
+    /// work? merge it if it's done"), else from the next turn on.
+    fn found_work(&self, host: &str, session: &str) {
         if !self.brain.in_user_turn() {
             return;
         }
         let key = crate::authorize::session_key(host, session);
+        let found = self
+            .pool
+            .hosts()
+            .into_iter()
+            .find(|s| s.spec.key == host)
+            .and_then(|slot| {
+                let s = slot.lock().sessions.get(session).cloned()?;
+                Some(crate::actions::session_names(&self.hands(), &slot, &s))
+            });
         let said = self.gate.said();
         let user: Vec<String> = said
             .lines
             .iter()
             .flat_map(|l| crate::authorize::names_of(&[&l.text]))
             .collect();
-        if crate::authorize::score(&user, &crate::authorize::names_of(&[query])) > 0 {
-            self.gate.discussed(&key);
-        } else {
-            self.gate.touched(&key);
+        match found {
+            Some(names) if crate::authorize::score(&user, &names) > 0 => self.gate.discussed(&key),
+            _ => self.gate.touched(&key),
         }
     }
 
@@ -1071,6 +1085,7 @@ impl Jarvis {
             family: crate::authorize::Family::Fable,
             target: crate::authorize::Target::None,
             readback: readback.clone(),
+            command: String::new(),
         };
         // The rule only: Fable is asked for by name ("have Fable look at
         // it"); the offer is the cheap way to find out otherwise.

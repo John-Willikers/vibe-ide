@@ -273,7 +273,12 @@ impl Gate {
     /// Jarvis just spoke up about `key` on his own (a prompt waiting): the
     /// thing the user's next "yeah, allow it" is about.
     pub fn spoke_up(&self, key: &str) {
-        self.lock().subjects_before = (vec![key.to_string()], Some(Instant::now()));
+        let mut s = self.lock();
+        // It's the newest thing brought up: what the last turn looked at
+        // mustn't take its place at the next turn.
+        s.subjects_now.clear();
+        s.touched_now.clear();
+        s.subjects_before = (vec![key.to_string()], Some(Instant::now()));
     }
 
     /// The risky action `key` ([`crate::authorize::Action::key`]) failed:
@@ -621,5 +626,12 @@ mod tests {
         g.heard("merge it");
         g.new_turn();
         assert_eq!(g.said().subjects, ["session:c/3"]);
+        // Touched, then he speaks up about another: the announced one is
+        // "it" at the next turn, not the one touched before.
+        g.touched("session:x/1");
+        g.spoke_up("session:y/2");
+        g.heard("yeah, allow it");
+        g.new_turn();
+        assert_eq!(g.said().subjects, ["session:y/2"]);
     }
 }
