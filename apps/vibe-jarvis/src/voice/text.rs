@@ -237,6 +237,10 @@ fn word(w: &str, prev: Option<&str>) -> Option<String> {
 }
 
 fn core_word(core: &str, prev: Option<&str>) -> Option<String> {
+    // A blob (a hash, base64, a wall of numerals): not read out.
+    if core.chars().nth(vibe_voice::g2p::MAX_WORD).is_some() {
+        return Some(String::new());
+    }
     let lower = core.to_lowercase();
     if lower.starts_with("http://") || lower.starts_with("https://") || lower.starts_with("www.") {
         return Some("a link".into());

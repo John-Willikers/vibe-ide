@@ -63,7 +63,17 @@ const VOWELS: &str = "AIOQWYaiuæɑɒɔəɛɜɪʊʌᵻ";
 pub struct Lexicon {
     words: HashMap<String, String>,
     british: bool,
+    /// The longest piece [`Self::compound`] tries (the longest word known,
+    /// at most [`MAX_PIECE`]).
+    max_piece: usize,
 }
+
+/// The longest known piece an unknown word is split into.
+const MAX_PIECE: usize = 24;
+
+/// Words longer than this (in characters) aren't said: a hash, a blob of
+/// base64 or a long run of numerals nobody wants read out.
+pub const MAX_WORD: usize = 40;
 
 impl Lexicon {
     /// Read a lexicon file (`word p h o n e s` per line); `british` for
@@ -97,7 +107,17 @@ impl Lexicon {
             };
             words.insert(w.to_string(), p);
         }
-        Self { words, british }
+        let max_piece = words
+            .keys()
+            .map(|k| k.chars().count())
+            .max()
+            .unwrap_or(1)
+            .min(MAX_PIECE);
+        Self {
+            words,
+            british,
+            max_piece,
+        }
     }
 
     /// How many words it knows.
@@ -154,7 +174,11 @@ impl Lexicon {
     }
 
     /// One word's phonemes (letters, digits and apostrophes; any case).
+    /// Nothing for a word over [`MAX_WORD`] characters.
     pub fn word(&self, word: &str) -> String {
+        if word.chars().nth(MAX_WORD).is_some() {
+            return String::new();
+        }
         if word.chars().all(|c| c.is_ascii_digit()) {
             return word
                 .chars()
@@ -389,34 +413,44 @@ impl Lexicon {
     fn compound(&self, w: &str) -> String {
         let chars: Vec<char> = w.chars().collect();
         let n = chars.len();
-        // best[i]: (cost, phonemes) for chars[..i].
-        let mut best: Vec<Option<(u32, Vec<String>)>> = vec![None; n + 1];
-        best[0] = Some((0, Vec::new()));
+        // best[j]: the cheapest cover of chars[..j] as (cost, where its
+        // last piece starts, that piece's phonemes); rebuilt at the end.
+        // Pieces are at most `max_piece` long: linear in the word.
+        let mut best: Vec<Option<(u32, usize, &str)>> = vec![None; n + 1];
+        best[0] = Some((0, 0, ""));
+        let mut piece = String::new();
         for i in 0..n {
-            let Some((cost, pieces)) = best[i].clone() else {
+            let Some((cost, _, _)) = best[i] else {
                 continue;
             };
-            let mut offer = |j: usize, c: u32, p: String| {
-                let total = cost + c;
-                if best[j].as_ref().is_none_or(|(b, _)| total < *b) {
-                    let mut v = pieces.clone();
-                    v.push(p);
-                    best[j] = Some((total, v));
-                }
-            };
-            for j in i + 2..=n {
-                let piece: String = chars[i..j].iter().collect();
-                if let Some(p) = self.known(&piece) {
+            // A letter's sound: always possible, the dearest.
+            if best[i + 1].is_none_or(|(b, _, _)| cost + 5 < b) {
+                best[i + 1] = Some((cost + 5, i, letter_sound(chars[i])));
+            }
+            piece.clear();
+            piece.push(chars[i]);
+            for j in i + 2..=n.min(i + self.max_piece) {
+                piece.push(chars[j - 1]);
+                if let Some(p) = self.words.get(&piece) {
                     // Short pieces are a worse guess than long ones.
-                    offer(j, if j - i == 2 { 4 } else { 3 }, p.to_string());
+                    let total = cost + if j - i == 2 { 4 } else { 3 };
+                    if best[j].is_none_or(|(b, _, _)| total < b) {
+                        best[j] = Some((total, i, p.as_str()));
+                    }
                 }
             }
-            offer(i + 1, 5, letter_sound(chars[i]).to_string());
         }
-        best[n]
-            .take()
-            .map(|(_, pieces)| join_pieces(pieces.into_iter()))
-            .unwrap_or_default()
+        let mut pieces = Vec::new();
+        let mut j = n;
+        while j > 0 {
+            let Some((_, i, p)) = best[j] else {
+                return String::new();
+            };
+            pieces.push(p.to_string());
+            j = i;
+        }
+        pieces.reverse();
+        join_pieces(pieces.into_iter())
     }
 }
 
@@ -673,6 +707,58 @@ wait w ˈ A t
     #[test]
     fn digits_one_by_one() {
         assert_eq!(lex().word("210"), "tˈu wˈʌn zˈɪɹO");
+    }
+
+    #[test]
+    fn odd_input_never_panics() {
+        let l = lex();
+        for t in [
+            "",
+            "   \n\t ",
+            "'",
+            "-",
+            "_",
+            "--'_'--",
+            "ǅ",
+            "٣",
+            "日本語",
+            "🎉🎉",
+            "\u{0}",
+        ] {
+            assert_eq!(l.phonemize(t), "", "{t:?}");
+            assert_eq!(l.word(t), "", "{t:?}");
+        }
+        // Punctuation alone is kept (Kokoro has tokens for it).
+        assert_eq!(l.phonemize("?!…"), "?!…");
+        // Accented letters: the plain ones still get sounds.
+        assert_eq!(l.word("café"), "kæf");
+        assert!(!l.word("İstanbul").is_empty());
+        assert!(!l.phonemize("İstanbul, café!").is_empty());
+        // Mixed case, marks and numerals in one word.
+        let w = l.word("aB-Cd_9x'");
+        assert!(!w.is_empty());
+        assert!(!l.phonemize("aB-Cd_9x'").is_empty());
+    }
+
+    #[test]
+    fn long_words_are_skipped_quickly() {
+        let l = lex();
+        let start = std::time::Instant::now();
+        let digits = "1234567890".repeat(400);
+        assert_eq!(l.word(&digits), "");
+        assert_eq!(l.phonemize(&format!("boss {digits} boss")), "bˈɔs bˈɔs");
+        let letters = "gitwellknownhub".repeat(700);
+        assert!(letters.len() > 10_000);
+        assert_eq!(l.word(&letters), "");
+        assert_eq!(l.phonemize(&letters), "");
+        // Just under the cap: split into pieces, still fast.
+        let under = "githubwellknownapple".repeat(2);
+        assert_eq!(under.chars().count(), MAX_WORD);
+        assert!(!l.word(&under).is_empty());
+        // The splitter itself is linear, whatever reaches it.
+        let pieces = l.compound(&"wellgit".repeat(3_000));
+        assert!(pieces.starts_with("wˈɛlɡˌɪt"), "{}", &pieces[..40]);
+        assert!(start.elapsed() < std::time::Duration::from_secs(1));
     }
 
     #[test]

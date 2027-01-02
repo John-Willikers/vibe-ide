@@ -625,9 +625,22 @@ fn unpack(dir: &Path, archive: &str, top: &str, files: &[ModelFile]) -> Result<(
     }
     for f in files {
         let from = unpacked.join(f.name);
-        let bytes = fs::read(&from)?;
-        let actual = hex(&Sha256::digest(&bytes));
-        if bytes.len() as u64 != f.size || !actual.eq_ignore_ascii_case(f.sha256) {
+        // Streamed: the model is 325 MB.
+        let mut hasher = Sha256::new();
+        let mut file = File::open(&from)?;
+        let mut buf = vec![0u8; 1 << 20];
+        let mut len = 0u64;
+        loop {
+            let n = file.read(&mut buf)?;
+            if n == 0 {
+                break;
+            }
+            hasher.update(&buf[..n]);
+            len += n as u64;
+        }
+        drop(file);
+        let actual = hex(&hasher.finalize());
+        if len != f.size || !actual.eq_ignore_ascii_case(f.sha256) {
             let _ = fs::remove_dir_all(&unpacked);
             return Err(VoiceError::Download(format!(
                 "{} in {archive} isn't the expected file",
@@ -1200,6 +1213,39 @@ mod tests {
 
     fn sha(data: &[u8]) -> String {
         hex(&Sha256::digest(data))
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn unpack_checks_each_file_by_its_streamed_hash() {
+        let dir = tempfile::tempdir().unwrap();
+        let top = dir.path().join("top");
+        fs::create_dir(&top).unwrap();
+        // Over one read buffer, so the hash is streamed in pieces.
+        let data = vec![7u8; (1 << 20) + 123];
+        fs::write(top.join("model.onnx"), &data).unwrap();
+        let ok = std::process::Command::new("tar")
+            .args(["-cjf", "a.tar.bz2", "top"])
+            .current_dir(dir.path())
+            .status()
+            .unwrap();
+        assert!(ok.success());
+        let good = ModelFile {
+            name: "model.onnx",
+            size: data.len() as u64,
+            sha256: Box::leak(sha(&data).into_boxed_str()),
+        };
+        let bad = ModelFile {
+            sha256: "00",
+            ..good
+        };
+        fs::remove_dir_all(&top).unwrap();
+        let e = unpack(dir.path(), "a.tar.bz2", "top", &[bad]).unwrap_err();
+        assert!(e.to_string().contains("isn't the expected file"), "{e}");
+        assert!(!dir.path().join("model.onnx").exists());
+        unpack(dir.path(), "a.tar.bz2", "top", &[good]).unwrap();
+        assert_eq!(fs::read(dir.path().join("model.onnx")).unwrap(), data);
+        assert!(!top.exists());
     }
 
     /// How the mock server answers one request.
